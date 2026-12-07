@@ -7,7 +7,12 @@ import os
 import sys
 from pathlib import Path
 
-from memoar.compare import format_comparison_report, run_comparison
+from memoar.compare import (
+    format_comparison_report,
+    format_hybrid_comparison_report,
+    run_comparison,
+    run_hybrid_comparison,
+)
 from memoar.embeddings import DEFAULT_MODEL
 from memoar.eval import (
     DEFAULT_EVAL_DIR,
@@ -21,6 +26,7 @@ from memoar.ingest import format_ingest_result, run_ingest
 from memoar.query import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
+    RETRIEVAL_STRATEGIES,
     QueryService,
     format_query_result,
 )
@@ -42,6 +48,8 @@ def _print_query_turn(service: QueryService, question: str, args: argparse.Names
     result = service.ask(
         question,
         top_k=args.top_k,
+        strategy=args.strategy,
+        candidate_k=args.candidate_k,
         llm=args.llm,
         ollama_model=args.ollama_model,
         ollama_url=args.ollama_url,
@@ -83,6 +91,11 @@ def _cmd_compare(args: argparse.Namespace) -> None:
     print(format_comparison_report(report))
 
 
+def _cmd_compare_hybrid(args: argparse.Namespace) -> None:
+    report = run_hybrid_comparison(index_dir=args.index_dir, candidate_k=args.candidate_k)
+    print(format_hybrid_comparison_report(report))
+
+
 def _cmd_eval(args: argparse.Namespace) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
@@ -95,6 +108,8 @@ def _cmd_eval(args: argparse.Namespace) -> None:
         chunk_size=args.chunk_size,
         overlap=args.overlap,
         top_k=args.top_k,
+        strategy=args.strategy,
+        candidate_k=args.candidate_k,
         embedding_model=args.model,
         ollama_model=args.ollama_model,
         ollama_url=args.ollama_url,
@@ -172,6 +187,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of top chunks to retrieve (default: 3).",
     )
     query_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default="hybrid-rerank",
+        help="Retrieval strategy (default: hybrid-rerank).",
+    )
+    query_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    query_parser.add_argument(
         "--llm",
         choices=["auto", "ollama", "none"],
         default="auto",
@@ -211,6 +238,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing chunks.json and embeddings.npy (default: ./index).",
     )
     compare_parser.set_defaults(handler=_cmd_compare)
+
+    compare_hybrid_parser = subparsers.add_parser(
+        "compare_hybrid",
+        aliases=["compare-hybrid"],
+        help="Compare naive, bm25, hybrid (RRF), and hybrid-rerank on API & CLI queries.",
+    )
+    compare_hybrid_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=DEFAULT_INDEX_DIR,
+        help="Directory containing chunks.json and embeddings.npy (default: ./index).",
+    )
+    compare_hybrid_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    compare_hybrid_parser.set_defaults(handler=_cmd_compare_hybrid)
 
     eval_parser = subparsers.add_parser(
         "eval",
@@ -257,6 +303,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="Number of top chunks to retrieve (default: 3).",
+    )
+    eval_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default="hybrid-rerank",
+        help="Retrieval strategy to evaluate (default: hybrid-rerank).",
+    )
+    eval_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
     )
     eval_parser.add_argument(
         "--model",

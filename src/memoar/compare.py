@@ -10,6 +10,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 from memoar.chunking import Chunk
 from memoar.embeddings import LocalEmbedder, cosine_similarity
+from memoar.query import RETRIEVAL_STRATEGIES, QueryService
 from memoar.store import DEFAULT_INDEX_DIR, load_index
 
 CURATED_QUERIES = [
@@ -17,6 +18,13 @@ CURATED_QUERIES = [
     "What should I do if the database runs out of client slots?",
     "How fast do we need to write up an outage report?",
     "What is the exact pg_basebackup command?",
+]
+
+HYBRID_CURATED_QUERIES = [
+    "What causes ERR_WEBHOOK_5042 and how do I replay failed events?",
+    "What does deployctl --rollback-on-5xx do?",
+    "How do we gradually shift a small percentage of live users to a new build?",
+    "How do we prevent duplicate charges when retrying after a 5024 gateway failure?",
 ]
 
 
@@ -159,4 +167,60 @@ def format_comparison_report(report: ComparisonReport) -> str:
             f"  - {chunk.chunk_id} (chars {chunk.start_char}-{chunk.end_char}): {', '.join(reasons)}"
         )
 
+    return "\n".join(lines)
+
+
+@dataclass
+class HybridComparisonItem:
+    """Retrieval results across naive, bm25, hybrid, and hybrid-rerank for one query."""
+
+    query: str
+    by_strategy: dict[str, list[RankedChunk]]
+
+
+@dataclass
+class HybridComparisonReport:
+    """Side-by-side comparison across all 4 retrieval strategies."""
+
+    comparisons: list[HybridComparisonItem]
+    candidate_k: int
+
+
+def run_hybrid_comparison(
+    *,
+    index_dir: Path = DEFAULT_INDEX_DIR,
+    queries: list[str] = HYBRID_CURATED_QUERIES,
+    top_k: int = 2,
+    candidate_k: int = 20,
+) -> HybridComparisonReport:
+    """Compare naive, bm25, hybrid (RRF), and hybrid-rerank across curated API/CLI queries."""
+    service = QueryService.from_index_dir(index_dir)
+    comparisons: list[HybridComparisonItem] = []
+
+    for query in queries:
+        by_strategy: dict[str, list[RankedChunk]] = {}
+        for strategy in RETRIEVAL_STRATEGIES:
+            hits = service.retrieve(
+                query, top_k=top_k, strategy=strategy, candidate_k=candidate_k
+            )
+            by_strategy[strategy] = [RankedChunk(chunk, score) for chunk, score in hits]
+        comparisons.append(HybridComparisonItem(query=query, by_strategy=by_strategy))
+
+    return HybridComparisonReport(comparisons=comparisons, candidate_k=candidate_k)
+
+
+def format_hybrid_comparison_report(report: HybridComparisonReport) -> str:
+    """Format a HybridComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Retrieval Strategy Comparison (candidate_k={report.candidate_k})",
+        "=" * 78,
+    ]
+    for item in report.comparisons:
+        lines.append(f"\nQuery: {item.query}")
+        for strategy in RETRIEVAL_STRATEGIES:
+            lines.append(f"  [{strategy}]")
+            for rank, match in enumerate(item.by_strategy.get(strategy, []), start=1):
+                lines.append(
+                    f"    {rank}. score={match.score:.4f} | {match.chunk.chunk_id} | {snippet(match.chunk.text)}"
+                )
     return "\n".join(lines)

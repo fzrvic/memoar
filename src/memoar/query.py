@@ -10,12 +10,21 @@ from pathlib import Path
 
 import numpy as np
 
+from memoar.bm25 import BM25Index
 from memoar.chunking import Chunk
 from memoar.embeddings import LocalEmbedder, cosine_similarity
+from memoar.rerank import DEFAULT_RERANKER_MODEL, CrossEncoderReranker, reciprocal_rank_fusion
 from memoar.store import DEFAULT_INDEX_DIR, load_index
 
 DEFAULT_OLLAMA_MODEL = "phi4-mini"
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
+RETRIEVAL_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
+_STRATEGY_SCORE_LABELS = {
+    "naive": "cosine",
+    "bm25": "bm25",
+    "hybrid": "rrf",
+    "hybrid-rerank": "rerank",
+}
 
 
 @dataclass
@@ -27,6 +36,7 @@ class QueryResult:
     prompt: str
     llm_answer: str | None
     ollama_error: str | None
+    strategy: str = "hybrid-rerank"
 
 
 def retrieve_top_k(
@@ -112,31 +122,103 @@ def call_ollama(
 
 
 class QueryService:
-    """Stateful query runner that loads the index and embedding model once."""
+    """Stateful query runner that loads the index, BM25 scorer, and embedding/rerank models."""
 
-    def __init__(self, chunks: list[Chunk], embeddings: np.ndarray, embedder: LocalEmbedder) -> None:
+    def __init__(
+        self,
+        chunks: list[Chunk],
+        embeddings: np.ndarray,
+        embedder: LocalEmbedder,
+        *,
+        reranker_model: str = DEFAULT_RERANKER_MODEL,
+    ) -> None:
         self.chunks = chunks
         self.embeddings = embeddings
         self.embedder = embedder
+        self.bm25 = BM25Index.from_chunks(chunks)
+        self.reranker_model = reranker_model
+        self._reranker: CrossEncoderReranker | None = None
+
+    def _get_reranker(self) -> CrossEncoderReranker:
+        if self._reranker is None:
+            self._reranker = CrossEncoderReranker(model_name=self.reranker_model)
+        return self._reranker
 
     @classmethod
-    def from_index_dir(cls, index_dir: Path = DEFAULT_INDEX_DIR) -> QueryService:
-        """Load the index and initialize the matching local embedder."""
+    def from_index_dir(
+        cls,
+        index_dir: Path = DEFAULT_INDEX_DIR,
+        *,
+        reranker_model: str = DEFAULT_RERANKER_MODEL,
+    ) -> QueryService:
+        """Load the index and initialize the matching local embedder and BM25 index."""
         index = load_index(index_dir)
         embedder = LocalEmbedder(model_name=index.model)
-        return cls(chunks=index.chunks, embeddings=index.embeddings, embedder=embedder)
+        return cls(
+            chunks=index.chunks,
+            embeddings=index.embeddings,
+            embedder=embedder,
+            reranker_model=reranker_model,
+        )
+
+    def retrieve(
+        self,
+        question: str,
+        *,
+        top_k: int = 3,
+        strategy: str = "hybrid-rerank",
+        candidate_k: int = 20,
+        rrf_k: int = 60,
+    ) -> list[tuple[Chunk, float]]:
+        """Retrieve top-k chunks using naive, bm25, hybrid (RRF), or hybrid-rerank."""
+        if strategy not in RETRIEVAL_STRATEGIES:
+            raise ValueError(
+                f"Unknown retrieval strategy '{strategy}'. Choose from {RETRIEVAL_STRATEGIES}."
+            )
+        if not self.chunks:
+            return []
+
+        k = max(1, min(top_k, len(self.chunks)))
+        if strategy == "naive":
+            return retrieve_top_k(question, self.embedder, self.chunks, self.embeddings, k)
+
+        if strategy == "bm25":
+            bm25_scores = self.bm25.score_all(question)
+            top_indices = np.argsort(bm25_scores)[::-1][:k]
+            return [(self.chunks[int(idx)], float(bm25_scores[int(idx)])) for idx in top_indices]
+
+        pool = min(max(candidate_k, k), len(self.chunks))
+        query_vec = self.embedder.embed_query(question)
+        dense_scores = cosine_similarity(query_vec, self.embeddings)
+        dense_ranked = [int(i) for i in np.argsort(dense_scores)[::-1][:pool]]
+
+        bm25_scores = self.bm25.score_all(question)
+        bm25_ranked = [
+            int(i) for i in np.argsort(bm25_scores)[::-1][:pool] if bm25_scores[int(i)] > 0
+        ]
+
+        fused = reciprocal_rank_fusion([dense_ranked, bm25_ranked], k=rrf_k)
+        if strategy == "hybrid":
+            return [(self.chunks[idx], score) for idx, score in fused[:k]]
+
+        candidates = [self.chunks[idx] for idx, _score in fused[:pool]]
+        return self._get_reranker().rerank(question, candidates, top_k=k)
 
     def ask(
         self,
         question: str,
         *,
         top_k: int = 3,
+        strategy: str = "hybrid-rerank",
+        candidate_k: int = 20,
         llm: str = "auto",
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via Ollama."""
-        retrieved = retrieve_top_k(question, self.embedder, self.chunks, self.embeddings, top_k)
+        retrieved = self.retrieve(
+            question, top_k=top_k, strategy=strategy, candidate_k=candidate_k
+        )
         prompt = build_grounded_prompt(question, retrieved)
 
         llm_answer: str | None = None
@@ -153,6 +235,7 @@ class QueryService:
             prompt=prompt,
             llm_answer=llm_answer,
             ollama_error=ollama_error,
+            strategy=strategy,
         )
 
 
@@ -164,16 +247,17 @@ def format_query_result(
     show_prompt: bool,
 ) -> str:
     """Format retrieved chunks, optional LLM answer, and grounded prompt for display."""
+    score_label = _STRATEGY_SCORE_LABELS.get(result.strategy, "score")
     lines: list[str] = [
         f"\nQuestion: {result.question}",
         "=" * 72,
-        f"Top-{len(result.retrieved)} Retrieved Chunks:",
+        f"Top-{len(result.retrieved)} Retrieved Chunks [strategy={result.strategy}]:",
     ]
 
     for rank, (chunk, score) in enumerate(result.retrieved, start=1):
         lines.append(
             f"\n[{rank}] {chunk.source} "
-            f"(chars {chunk.start_char}-{chunk.end_char}) | cosine={score:.4f}"
+            f"(chars {chunk.start_char}-{chunk.end_char}) | {score_label}={score:.4f}"
         )
         lines.append("-" * 72)
         lines.append(chunk.text.strip())

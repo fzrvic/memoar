@@ -97,6 +97,8 @@ class EvalSummary:
     chunk_size: int
     overlap: int
     top_k: int
+    strategy: str
+    candidate_k: int
     embedding_model: str
     ollama_model: str
     retrieval_only: bool
@@ -377,6 +379,8 @@ def run_eval(
     chunk_size: int = 400,
     overlap: int = 80,
     top_k: int = 3,
+    strategy: str = "hybrid-rerank",
+    candidate_k: int = 20,
     embedding_model: str = DEFAULT_MODEL,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
@@ -414,8 +418,8 @@ def run_eval(
         if on_progress is not None:
             on_progress(idx, total, q.question_id)
 
-        retrieved = retrieve_top_k(
-            q.question, service.embedder, service.chunks, service.embeddings, top_k
+        retrieved = service.retrieve(
+            q.question, top_k=top_k, strategy=strategy, candidate_k=candidate_k
         )
         answerable = bool(q.expected_sources)
 
@@ -453,6 +457,8 @@ def run_eval(
             res = service.ask(
                 q.question,
                 top_k=top_k,
+                strategy=strategy,
+                candidate_k=candidate_k,
                 llm="ollama",
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
@@ -544,6 +550,8 @@ def run_eval(
         chunk_size=chunk_size,
         overlap=overlap,
         top_k=top_k,
+        strategy=strategy,
+        candidate_k=candidate_k,
         embedding_model=embedding_model,
         ollama_model=ollama_model,
         retrieval_only=retrieval_only,
@@ -561,7 +569,9 @@ def run_eval(
 
     serialized = asdict(summary)
     serialized["results_path"] = str(results_path)
-    results_path.write_text(json.dumps(serialized, indent=2), encoding="utf-8")
+    encoded = json.dumps(serialized, indent=2)
+    results_path.write_text(encoded, encoding="utf-8")
+    (eval_dir / f"results_{strategy}.json").write_text(encoded, encoding="utf-8")
     return summary
 
 
@@ -571,6 +581,7 @@ def format_eval_report(summary: EvalSummary) -> str:
         "\nStandardized RAG Benchmark Report",
         "=" * 78,
         f"Dataset         : {summary.dataset} ({summary.subset} / {summary.split})",
+        f"Strategy        : {summary.strategy} (candidate_k={summary.candidate_k})",
         (
             f"Questions       : {summary.num_questions} "
             f"({summary.num_answerable} answerable, {summary.num_unanswerable} unanswerable)"

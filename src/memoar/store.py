@@ -1,0 +1,73 @@
+"""Persistence helpers and default workspace paths for the local vector index."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from memoar.chunking import Chunk
+from memoar.embeddings import DEFAULT_MODEL
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+DEFAULT_INDEX_DIR = PROJECT_ROOT / "index"
+
+
+@dataclass
+class IndexData:
+    """Loaded vector index metadata, chunks, and embedding matrix."""
+
+    model: str
+    chunk_size: int
+    overlap: int
+    chunks: list[Chunk]
+    embeddings: np.ndarray
+
+
+def save_index(
+    index_dir: Path,
+    *,
+    model: str,
+    chunk_size: int,
+    overlap: int,
+    chunks: list[Chunk],
+    embeddings: np.ndarray,
+) -> tuple[Path, Path]:
+    """Persist chunks.json and embeddings.npy into index_dir."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    chunks_path = index_dir / "chunks.json"
+    embeddings_path = index_dir / "embeddings.npy"
+
+    payload = {
+        "model": model,
+        "chunk_size": chunk_size,
+        "overlap": overlap,
+        "chunks": [chunk.to_dict() for chunk in chunks],
+    }
+    chunks_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    np.save(embeddings_path, embeddings)
+    return chunks_path, embeddings_path
+
+
+def load_index(index_dir: Path) -> IndexData:
+    """Load chunks metadata and embedding matrix from index_dir."""
+    chunks_path = index_dir / "chunks.json"
+    embeddings_path = index_dir / "embeddings.npy"
+
+    if not chunks_path.is_file() or not embeddings_path.is_file():
+        raise FileNotFoundError(
+            f"Index not found in {index_dir}. Run `uv run memoar ingest` first."
+        )
+
+    payload: dict[str, Any] = json.loads(chunks_path.read_text(encoding="utf-8"))
+    return IndexData(
+        model=str(payload.get("model", DEFAULT_MODEL)),
+        chunk_size=int(payload.get("chunk_size", 400)),
+        overlap=int(payload.get("overlap", 80)),
+        chunks=[Chunk.from_dict(item) for item in payload["chunks"]],
+        embeddings=np.load(embeddings_path),
+    )

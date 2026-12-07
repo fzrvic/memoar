@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import numpy as np
 
-DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+from memoar.config import DEFAULT_EMBEDDING_MODEL
+
+DEFAULT_MODEL = DEFAULT_EMBEDDING_MODEL
 
 
 class LocalEmbedder:
     """Wrapper around a local SentenceTransformer embedding model."""
 
     def __init__(self, model_name: str = DEFAULT_MODEL) -> None:
-        # Lazy import keeps CLI help/argument parsing fast without loading PyTorch.
+        # Lazy import keeps CLI/MCP startup fast without loading PyTorch eagerly.
         from sentence_transformers import SentenceTransformer
 
         self.model_name = model_name

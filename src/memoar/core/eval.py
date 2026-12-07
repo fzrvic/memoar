@@ -13,19 +13,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from memoar.chunking import Chunk
-from memoar.embeddings import DEFAULT_MODEL
-from memoar.ingest import run_ingest
-from memoar.query import (
+from memoar.config import (
+    DEFAULT_EMBEDDING_MODEL,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
-    QueryService,
-    call_ollama,
-    retrieve_top_k,
+    MemoarConfig,
 )
-from memoar.store import PROJECT_ROOT
+from memoar.core.chunking import Chunk
+from memoar.core.generation import call_ollama
+from memoar.core.ingest import run_ingest
+from memoar.core.retrieval import QueryService
 
-DEFAULT_EVAL_DIR = PROJECT_ROOT / "eval"
 HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 DEFAULT_DATASET = "galileo-ai/ragbench"
 DEFAULT_SUBSET = "techqa"
@@ -151,7 +149,7 @@ def _fetch_hf_rows(
 
 def ensure_eval_dataset(
     *,
-    eval_dir: Path = DEFAULT_EVAL_DIR,
+    eval_dir: Path | None = None,
     dataset: str = DEFAULT_DATASET,
     subset: str = DEFAULT_SUBSET,
     split: str = DEFAULT_SPLIT,
@@ -159,8 +157,9 @@ def ensure_eval_dataset(
     refresh: bool = False,
 ) -> tuple[dict[str, Any], list[EvalQuestion]]:
     """Load cached standardized eval dataset, or download and prepare it from HuggingFace."""
-    benchmark_path = eval_dir / "benchmark.json"
-    corpus_dir = eval_dir / "corpus"
+    resolved_eval_dir = eval_dir if eval_dir is not None else MemoarConfig.resolve().eval_dir
+    benchmark_path = resolved_eval_dir / "benchmark.json"
+    corpus_dir = resolved_eval_dir / "corpus"
 
     if not refresh and benchmark_path.is_file() and corpus_dir.is_dir():
         cached = json.loads(benchmark_path.read_text(encoding="utf-8"))
@@ -243,21 +242,22 @@ def ensure_eval_dataset(
         "num_corpus_docs": len(hash_to_doc_name),
         "questions": [q.to_dict() for q in questions],
     }
-    eval_dir.mkdir(parents=True, exist_ok=True)
+    resolved_eval_dir.mkdir(parents=True, exist_ok=True)
     benchmark_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return metadata, questions
 
 
 def ensure_eval_index(
     *,
-    eval_dir: Path = DEFAULT_EVAL_DIR,
+    eval_dir: Path | None = None,
     chunk_size: int = 400,
     overlap: int = 80,
-    embedding_model: str = DEFAULT_MODEL,
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     refresh: bool = False,
 ) -> int:
     """Build or reuse the vector index for the cached eval corpus; return chunk count."""
-    index_dir = eval_dir / "index"
+    resolved_eval_dir = eval_dir if eval_dir is not None else MemoarConfig.resolve().eval_dir
+    index_dir = resolved_eval_dir / "index"
     chunks_path = index_dir / "chunks.json"
     embeddings_path = index_dir / "embeddings.npy"
 
@@ -271,7 +271,7 @@ def ensure_eval_index(
             return len(payload.get("chunks", []))
 
     ingest_result = run_ingest(
-        data_dir=eval_dir / "corpus",
+        data_dir=resolved_eval_dir / "corpus",
         index_dir=index_dir,
         chunk_size=chunk_size,
         overlap=overlap,
@@ -371,7 +371,7 @@ def _mean(values: list[float]) -> float:
 
 def run_eval(
     *,
-    eval_dir: Path = DEFAULT_EVAL_DIR,
+    eval_dir: Path | None = None,
     dataset: str = DEFAULT_DATASET,
     subset: str = DEFAULT_SUBSET,
     split: str = DEFAULT_SPLIT,
@@ -381,7 +381,7 @@ def run_eval(
     top_k: int = 3,
     strategy: str = "hybrid-rerank",
     candidate_k: int = 20,
-    embedding_model: str = DEFAULT_MODEL,
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     retrieval_only: bool = False,
@@ -389,8 +389,9 @@ def run_eval(
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> EvalSummary:
     """Run standardized RAG evaluation and persist latest_results.json."""
+    resolved_eval_dir = eval_dir if eval_dir is not None else MemoarConfig.resolve().eval_dir
     metadata, questions = ensure_eval_dataset(
-        eval_dir=eval_dir,
+        eval_dir=resolved_eval_dir,
         dataset=dataset,
         subset=subset,
         split=split,
@@ -398,18 +399,18 @@ def run_eval(
         refresh=refresh,
     )
     num_chunks = ensure_eval_index(
-        eval_dir=eval_dir,
+        eval_dir=resolved_eval_dir,
         chunk_size=chunk_size,
         overlap=overlap,
         embedding_model=embedding_model,
         refresh=refresh,
     )
 
-    corpus_dir = eval_dir / "corpus"
+    corpus_dir = resolved_eval_dir / "corpus"
     corpus_texts = {
         path.name: path.read_text(encoding="utf-8") for path in sorted(corpus_dir.glob("*.md"))
     }
-    service = QueryService.from_index_dir(eval_dir / "index")
+    service = QueryService.from_index_dir(resolved_eval_dir / "index")
 
     results: list[QuestionEvalResult] = []
     total = len(questions)
@@ -537,7 +538,7 @@ def run_eval(
         )
         crag_avg = _mean([float(r.crag_score) for r in results if r.crag_score is not None])
 
-    results_path = eval_dir / "latest_results.json"
+    results_path = resolved_eval_dir / "latest_results.json"
     summary = EvalSummary(
         dataset=str(metadata["dataset"]),
         subset=str(metadata["subset"]),
@@ -571,7 +572,7 @@ def run_eval(
     serialized["results_path"] = str(results_path)
     encoded = json.dumps(serialized, indent=2)
     results_path.write_text(encoded, encoding="utf-8")
-    (eval_dir / f"results_{strategy}.json").write_text(encoded, encoding="utf-8")
+    (resolved_eval_dir / f"results_{strategy}.json").write_text(encoded, encoding="utf-8")
     return summary
 
 

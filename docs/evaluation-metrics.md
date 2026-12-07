@@ -4,6 +4,8 @@
 
 Results are saved to `eval/latest_results.json` and per-strategy snapshots `eval/results_<strategy>.json`.
 
+See also: [01 — Naive RAG Architecture](01-naive-rag.md) | [02 — Hybrid Search + Reranking Architecture](02-hybrid-search-reranking.md)
+
 ---
 
 ## 1. Retrieval Metrics *(Answerable Questions Only)*

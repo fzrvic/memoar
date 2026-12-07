@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from memoar.chunking import Chunk, fixed_size_chunk, load_markdown_files
-from memoar.embeddings import DEFAULT_MODEL, LocalEmbedder
-from memoar.store import DEFAULT_DATA_DIR, DEFAULT_INDEX_DIR, save_index
+from memoar.config import DEFAULT_EMBEDDING_MODEL, MemoarConfig
+from memoar.core.chunking import Chunk, fixed_size_chunk, load_markdown_files
+from memoar.core.embeddings import LocalEmbedder
+from memoar.core.store import save_index
 
 
 @dataclass
@@ -27,14 +28,16 @@ class IngestResult:
 
 def run_ingest(
     *,
-    data_dir: Path = DEFAULT_DATA_DIR,
-    index_dir: Path = DEFAULT_INDEX_DIR,
+    data_dir: Path | None = None,
+    index_dir: Path | None = None,
     chunk_size: int = 400,
     overlap: int = 80,
-    model: str = DEFAULT_MODEL,
+    model: str = DEFAULT_EMBEDDING_MODEL,
+    embedder: LocalEmbedder | None = None,
 ) -> IngestResult:
     """Load Markdown files, chunk them, embed them, and persist the vector index."""
-    documents = load_markdown_files(data_dir)
+    cfg = MemoarConfig.resolve(data_dir=data_dir, index_dir=index_dir, embedding_model=model)
+    documents = load_markdown_files(cfg.data_dir)
 
     all_chunks: list[Chunk] = []
     for source, content in documents:
@@ -50,11 +53,15 @@ def run_ingest(
     if not all_chunks:
         raise ValueError("No non-empty chunks were produced from the Markdown files.")
 
-    embedder = LocalEmbedder(model_name=model)
-    matrix = embedder.embed_texts([chunk.text for chunk in all_chunks])
+    active_embedder = (
+        embedder
+        if embedder is not None and embedder.model_name == cfg.embedding_model
+        else LocalEmbedder(model_name=cfg.embedding_model)
+    )
+    matrix = active_embedder.embed_texts([chunk.text for chunk in all_chunks])
     chunks_path, embeddings_path = save_index(
-        index_dir,
-        model=model,
+        cfg.index_dir,
+        model=cfg.embedding_model,
         chunk_size=chunk_size,
         overlap=overlap,
         chunks=all_chunks,
@@ -64,7 +71,7 @@ def run_ingest(
     return IngestResult(
         num_files=len(documents),
         num_chunks=len(all_chunks),
-        model=model,
+        model=cfg.embedding_model,
         chunk_size=chunk_size,
         overlap=overlap,
         embedding_shape=tuple(matrix.shape),

@@ -8,10 +8,11 @@ from pathlib import Path
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from memoar.chunking import Chunk
-from memoar.embeddings import LocalEmbedder, cosine_similarity
-from memoar.query import RETRIEVAL_STRATEGIES, QueryService
-from memoar.store import DEFAULT_INDEX_DIR, load_index
+from memoar.config import MemoarConfig
+from memoar.core.chunking import Chunk
+from memoar.core.embeddings import LocalEmbedder, cosine_similarity
+from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
+from memoar.core.store import load_index
 
 CURATED_QUERIES = [
     "How do I bounce nginx without dropping traffic?",
@@ -88,12 +89,15 @@ def check_chunk_boundaries(chunks: list[Chunk]) -> list[tuple[Chunk, list[str]]]
 
 def run_comparison(
     *,
-    index_dir: Path = DEFAULT_INDEX_DIR,
+    index_dir: Path | None = None,
     queries: list[str] = CURATED_QUERIES,
     top_k: int = 2,
 ) -> ComparisonReport:
     """Run TF-IDF vs. dense cosine search on curated queries and check chunk boundaries."""
-    index = load_index(index_dir)
+    resolved_index_dir = (
+        index_dir if index_dir is not None else MemoarConfig.resolve().index_dir
+    )
+    index = load_index(resolved_index_dir)
     embedder = LocalEmbedder(model_name=index.model)
 
     vectorizer = TfidfVectorizer()
@@ -188,7 +192,7 @@ class HybridComparisonReport:
 
 def run_hybrid_comparison(
     *,
-    index_dir: Path = DEFAULT_INDEX_DIR,
+    index_dir: Path | None = None,
     queries: list[str] = HYBRID_CURATED_QUERIES,
     top_k: int = 2,
     candidate_k: int = 20,

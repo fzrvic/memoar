@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from memoar.chunking import Chunk
-
-DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+from memoar.config import DEFAULT_RERANKER_MODEL
+from memoar.core.chunking import Chunk
 
 
 def reciprocal_rank_fusion(
@@ -34,7 +33,7 @@ class CrossEncoderReranker:
     """Wrapper around a local sentence-transformers CrossEncoder."""
 
     def __init__(self, model_name: str = DEFAULT_RERANKER_MODEL) -> None:
-        # Lazy import keeps CLI startup fast when reranking is not invoked.
+        # Lazy import keeps startup fast when reranking is not invoked.
         from sentence_transformers import CrossEncoder
 
         self.model_name = model_name

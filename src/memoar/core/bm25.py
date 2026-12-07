@@ -8,7 +8,7 @@ from collections import Counter
 
 import numpy as np
 
-from memoar.chunking import Chunk
+from memoar.core.chunking import Chunk
 
 _STOP_WORDS = frozenset(
     {

@@ -1,4 +1,4 @@
-"""Persistence helpers and default workspace paths for the local vector index."""
+"""Persistence helpers for the local vector index."""
 
 from __future__ import annotations
 
@@ -9,12 +9,8 @@ from typing import Any
 
 import numpy as np
 
-from memoar.chunking import Chunk
-from memoar.embeddings import DEFAULT_MODEL
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
-DEFAULT_INDEX_DIR = PROJECT_ROOT / "index"
+from memoar.config import DEFAULT_EMBEDDING_MODEL
+from memoar.core.chunking import Chunk
 
 
 @dataclass
@@ -26,6 +22,14 @@ class IndexData:
     overlap: int
     chunks: list[Chunk]
     embeddings: np.ndarray
+
+
+def get_index_mtime(index_dir: Path) -> float | None:
+    """Return the modification timestamp of chunks.json, or None if missing."""
+    chunks_path = index_dir / "chunks.json"
+    if not chunks_path.is_file():
+        return None
+    return chunks_path.stat().st_mtime
 
 
 def save_index(
@@ -60,12 +64,12 @@ def load_index(index_dir: Path) -> IndexData:
 
     if not chunks_path.is_file() or not embeddings_path.is_file():
         raise FileNotFoundError(
-            f"Index not found in {index_dir}. Run `uv run memoar ingest` first."
+            f"Index not found in {index_dir}. Run `memoar ingest` (or `memoar_ingest`) first."
         )
 
     payload: dict[str, Any] = json.loads(chunks_path.read_text(encoding="utf-8"))
     return IndexData(
-        model=str(payload.get("model", DEFAULT_MODEL)),
+        model=str(payload.get("model", DEFAULT_EMBEDDING_MODEL)),
         chunk_size=int(payload.get("chunk_size", 400)),
         overlap=int(payload.get("overlap", 80)),
         chunks=[Chunk.from_dict(item) for item in payload["chunks"]],

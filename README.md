@@ -6,16 +6,27 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 
 | Roadmap Concept | File | What It Does |
 | --- | --- | --- |
-| Document Loading & Chunking | [`src/memoar/chunking.py`](src/memoar/chunking.py) | Reads `*.md` files from `data/` and slices fixed-size overlapping character windows |
-| Dense Embeddings & Cosine | [`src/memoar/embeddings.py`](src/memoar/embeddings.py) | Encodes chunks/queries with `sentence-transformers/all-MiniLM-L6-v2` and computes NumPy cosine similarity |
-| Sparse BM25 Keyword Search | [`src/memoar/bm25.py`](src/memoar/bm25.py) | Okapi BM25 scorer preserving exact error codes (`ERR_UPSTREAM_5024`) and CLI flags (`--rollback-on-5xx`) |
-| RRF & Cross-Encoder Reranker | [`src/memoar/rerank.py`](src/memoar/rerank.py) | Fuses dense + BM25 via Reciprocal Rank Fusion and reranks with `cross-encoder/ms-marco-MiniLM-L-6-v2` |
-| Local Vector Index Persistence | [`src/memoar/store.py`](src/memoar/store.py) | Saves and loads `index/chunks.json` and `index/embeddings.npy` |
-| Indexing Pipeline | [`src/memoar/ingest.py`](src/memoar/ingest.py) | Orchestrates document loading, chunking, embedding, and persistence |
-| Retrieval & Grounded Prompting | [`src/memoar/query.py`](src/memoar/query.py) | Supports `--strategy naive \| bm25 \| hybrid \| hybrid-rerank` + `phi4-mini` via Ollama |
-| Diagnostic Comparisons | [`src/memoar/compare.py`](src/memoar/compare.py) | `compare_tfidf` (boundaries + TF-IDF) and `compare_hybrid` (all 4 strategies side-by-side) |
-| Standardized Benchmark Eval | [`src/memoar/eval.py`](src/memoar/eval.py) | Pulls a cached RAGBench slice and scores retrieval + `phi4-mini` LLM-as-a-judge |
-| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_tfidf`, `memoar compare_hybrid`, and `memoar eval` |
+| Portable Config & Paths | [`src/memoar/config.py`](src/memoar/config.py) | Resolves `MEMOAR_*` / `OLLAMA_*` env vars, repo checkout, or `~/.local/share/memoar` |
+| Document Loading & Chunking | [`src/memoar/core/chunking.py`](src/memoar/core/chunking.py) | Reads `*.md` files from `data/` and slices fixed-size overlapping character windows |
+| Dense Embeddings & Cosine | [`src/memoar/core/embeddings.py`](src/memoar/core/embeddings.py) | Encodes chunks/queries with `sentence-transformers/all-MiniLM-L6-v2` and computes NumPy cosine similarity |
+| Sparse BM25 Keyword Search | [`src/memoar/core/bm25.py`](src/memoar/core/bm25.py) | Okapi BM25 scorer preserving exact error codes (`ERR_UPSTREAM_5024`) and CLI flags (`--rollback-on-5xx`) |
+| RRF & Cross-Encoder Reranker | [`src/memoar/core/rerank.py`](src/memoar/core/rerank.py) | Fuses dense + BM25 via Reciprocal Rank Fusion and reranks with `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| Local Vector Index Persistence | [`src/memoar/core/store.py`](src/memoar/core/store.py) | Saves and loads `index/chunks.json` and `index/embeddings.npy` |
+| Indexing Pipeline | [`src/memoar/core/ingest.py`](src/memoar/core/ingest.py) | Orchestrates document loading, chunking, embedding, and persistence |
+| Retrieval & Grounded Prompting | [`src/memoar/core/retrieval.py`](src/memoar/core/retrieval.py), [`src/memoar/core/generation.py`](src/memoar/core/generation.py) | Supports `--strategy naive \| bm25 \| hybrid \| hybrid-rerank` + `phi4-mini` via Ollama |
+| Long-Lived Service Facade | [`src/memoar/core/service.py`](src/memoar/core/service.py) | Caches models/index with `chunks.json` `mtime` auto-reload and path-traversal guards |
+| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf` (boundaries + TF-IDF) and `compare_hybrid` (all 4 strategies side-by-side) |
+| Standardized Benchmark Eval | [`src/memoar/core/eval.py`](src/memoar/core/eval.py) | Pulls a cached RAGBench slice and scores retrieval + `phi4-mini` LLM-as-a-judge |
+| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_tfidf`, `memoar compare_hybrid`, `memoar eval`, and `memoar mcp` |
+| Local MCP Stdio Server | [`src/memoar/mcp_server.py`](src/memoar/mcp_server.py) | Exposes `memoar-mcp` (`memoar_search`, `memoar_ask`, `memoar_ingest`, `memoar_list_sources`, `memoar_read_document`) |
+
+## Architecture Docs
+
+- [01 — Naive (Basic) RAG Architecture](docs/01-naive-rag.md)
+- [02 — Hybrid Search + Reranking RAG Architecture](docs/02-hybrid-search-reranking.md)
+- [Evaluation Metrics Guide](docs/evaluation-metrics.md)
+- [Local MCP Rearchitecture & Packaging Plan](docs/mcp-architecture-plan.md)
+- [Local MCP Integration Guide (`mcp_config.json`)](docs/mcp-integration.md)
 
 ## Setup (`uv` + Python 3.11)
 
@@ -83,6 +94,24 @@ uv run memoar eval --strategy hybrid-rerank
 ```
 
 See [`docs/evaluation-metrics.md`](docs/evaluation-metrics.md) for metric formulas, the grounding decision matrix, and recorded benchmark scores.
+
+### 5. Run as a Local MCP Server (`stdio`)
+
+Launch the MCP server directly or via the CLI subcommand:
+
+```bash
+uv run memoar-mcp
+# or
+uv run memoar mcp
+```
+
+See [`docs/mcp-integration.md`](docs/mcp-integration.md) for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop, and Cursor configuration snippets.
+
+### 6. Run Tests
+
+```bash
+uv run pytest
+```
 
 ## Hands-On Experiments
 

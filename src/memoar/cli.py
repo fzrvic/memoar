@@ -1,36 +1,28 @@
-"""Thin consolidated CLI dispatching to memoar domain modules."""
+"""Thin consolidated CLI dispatching to Memoar core modules and MCP server."""
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
-from memoar.compare import (
+from memoar.config import MemoarConfig
+from memoar.core.compare import (
     format_comparison_report,
     format_hybrid_comparison_report,
     run_comparison,
     run_hybrid_comparison,
 )
-from memoar.embeddings import DEFAULT_MODEL
-from memoar.eval import (
-    DEFAULT_EVAL_DIR,
+from memoar.core.eval import (
     DEFAULT_NUM_QUESTIONS,
     DEFAULT_SPLIT,
     DEFAULT_SUBSET,
     format_eval_report,
     run_eval,
 )
-from memoar.ingest import format_ingest_result, run_ingest
-from memoar.query import (
-    DEFAULT_OLLAMA_MODEL,
-    DEFAULT_OLLAMA_URL,
-    RETRIEVAL_STRATEGIES,
-    QueryService,
-    format_query_result,
-)
-from memoar.store import DEFAULT_DATA_DIR, DEFAULT_INDEX_DIR
+from memoar.core.generation import format_query_result
+from memoar.core.ingest import format_ingest_result, run_ingest
+from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 
 
 def _cmd_ingest(args: argparse.Namespace) -> None:
@@ -72,7 +64,7 @@ def _cmd_query(args: argparse.Namespace) -> None:
         _print_query_turn(service, args.question, args)
         return
 
-    print("Interactive Naive RAG Q&A (type 'exit' or 'quit' to stop).")
+    print("Interactive Memoar RAG Q&A (type 'exit' or 'quit' to stop).")
     while True:
         try:
             question = input("\nAsk> ").strip()
@@ -120,11 +112,26 @@ def _cmd_eval(args: argparse.Namespace) -> None:
     print(format_eval_report(summary))
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _cmd_mcp(args: argparse.Namespace) -> None:
+    from memoar.mcp_server import main as run_mcp_main
+
+    cfg = MemoarConfig.resolve(
+        data_dir=args.data_dir,
+        index_dir=args.index_dir,
+        strategy=args.strategy,
+        ollama_model=args.ollama_model,
+        ollama_url=args.ollama_url,
+    )
+    run_mcp_main(config=cfg)
+
+
+def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
     """Build the top-level memoar CLI argument parser."""
+    cfg = config or MemoarConfig.resolve()
+
     parser = argparse.ArgumentParser(
         prog="memoar",
-        description="Local Naive RAG CLI for ingesting, querying, and comparing retrieval.",
+        description="Local RAG CLI and MCP server for ingesting, querying, and comparing retrieval.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -135,14 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument(
         "--data-dir",
         type=Path,
-        default=DEFAULT_DATA_DIR,
-        help="Directory containing source *.md files (default: ./data).",
+        default=cfg.data_dir,
+        help="Directory containing source *.md files.",
     )
     ingest_parser.add_argument(
         "--index-dir",
         type=Path,
-        default=DEFAULT_INDEX_DIR,
-        help="Output directory for chunks.json and embeddings.npy (default: ./index).",
+        default=cfg.index_dir,
+        help="Output directory for chunks.json and embeddings.npy.",
     )
     ingest_parser.add_argument(
         "--chunk-size",
@@ -159,8 +166,8 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument(
         "--model",
         type=str,
-        default=DEFAULT_MODEL,
-        help=f"SentenceTransformer model name (default: {DEFAULT_MODEL}).",
+        default=cfg.embedding_model,
+        help=f"SentenceTransformer model name (default: {cfg.embedding_model}).",
     )
     ingest_parser.set_defaults(handler=_cmd_ingest)
 
@@ -177,8 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     query_parser.add_argument(
         "--index-dir",
         type=Path,
-        default=DEFAULT_INDEX_DIR,
-        help="Directory containing chunks.json and embeddings.npy (default: ./index).",
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
     )
     query_parser.add_argument(
         "--top-k",
@@ -189,8 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
     query_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default="hybrid-rerank",
-        help="Retrieval strategy (default: hybrid-rerank).",
+        default=cfg.strategy,
+        help=f"Retrieval strategy (default: {cfg.strategy}).",
     )
     query_parser.add_argument(
         "--candidate-k",
@@ -204,19 +211,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Generation mode: auto (use Ollama if running), ollama, or none (default: auto).",
     )
-    default_ollama_model = os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
-    default_ollama_url = os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL)
-
     query_parser.add_argument(
         "--ollama-model",
         type=str,
-        default=default_ollama_model,
-        help=f"Local Ollama model name (default: {default_ollama_model}).",
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
     )
     query_parser.add_argument(
         "--ollama-url",
         type=str,
-        default=default_ollama_url,
+        default=cfg.ollama_url,
         help="Ollama generate endpoint URL.",
     )
     query_parser.add_argument(
@@ -234,8 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument(
         "--index-dir",
         type=Path,
-        default=DEFAULT_INDEX_DIR,
-        help="Directory containing chunks.json and embeddings.npy (default: ./index).",
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
     )
     compare_parser.set_defaults(handler=_cmd_compare)
 
@@ -247,8 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
     compare_hybrid_parser.add_argument(
         "--index-dir",
         type=Path,
-        default=DEFAULT_INDEX_DIR,
-        help="Directory containing chunks.json and embeddings.npy (default: ./index).",
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
     )
     compare_hybrid_parser.add_argument(
         "--candidate-k",
@@ -260,13 +264,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Evaluate Naive RAG on a standardized HuggingFace RAGBench slice.",
+        help="Evaluate Memoar RAG on a standardized HuggingFace RAGBench slice.",
     )
     eval_parser.add_argument(
         "--eval-dir",
         type=Path,
-        default=DEFAULT_EVAL_DIR,
-        help="Directory for cached benchmark corpus, index, and results (default: ./eval).",
+        default=cfg.eval_dir,
+        help="Directory for cached benchmark corpus, index, and results.",
     )
     eval_parser.add_argument(
         "--subset",
@@ -307,8 +311,8 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default="hybrid-rerank",
-        help="Retrieval strategy to evaluate (default: hybrid-rerank).",
+        default=cfg.strategy,
+        help=f"Retrieval strategy to evaluate (default: {cfg.strategy}).",
     )
     eval_parser.add_argument(
         "--candidate-k",
@@ -319,8 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--model",
         type=str,
-        default=DEFAULT_MODEL,
-        help=f"SentenceTransformer model name (default: {DEFAULT_MODEL}).",
+        default=cfg.embedding_model,
+        help=f"SentenceTransformer model name (default: {cfg.embedding_model}).",
     )
     eval_parser.add_argument(
         "--retrieval-only",
@@ -335,16 +339,52 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--ollama-model",
         type=str,
-        default=default_ollama_model,
-        help=f"Local Ollama model name (default: {default_ollama_model}).",
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
     )
     eval_parser.add_argument(
         "--ollama-url",
         type=str,
-        default=default_ollama_url,
+        default=cfg.ollama_url,
         help="Ollama generate endpoint URL.",
     )
     eval_parser.set_defaults(handler=_cmd_eval)
+
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Start the local Memoar MCP server over stdio transport.",
+    )
+    mcp_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Override Markdown knowledge base directory (defaults to MEMOAR_DATA_DIR / repo / XDG).",
+    )
+    mcp_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=None,
+        help="Override vector index directory (defaults to MEMOAR_INDEX_DIR / repo / XDG).",
+    )
+    mcp_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=None,
+        help="Override default retrieval strategy.",
+    )
+    mcp_parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=None,
+        help="Override local Ollama model name.",
+    )
+    mcp_parser.add_argument(
+        "--ollama-url",
+        type=str,
+        default=None,
+        help="Override Ollama generate endpoint URL.",
+    )
+    mcp_parser.set_defaults(handler=_cmd_mcp)
 
     return parser
 

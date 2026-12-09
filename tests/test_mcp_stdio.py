@@ -35,6 +35,7 @@ def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path]:
             text=doc_text,
             start_char=0,
             end_char=len(doc_text),
+            metadata={"category": "runbook"},
         )
     ]
     save_index(
@@ -44,6 +45,7 @@ def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path]:
         overlap=80,
         chunks=chunks,
         embeddings=np.ones((1, 384), dtype=np.float32),
+        metadata_schema={"category": {"type": "string", "values": ["runbook"]}},
     )
     return data_dir, index_dir
 
@@ -96,11 +98,17 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
 
                 search_res = await session.call_tool(
                     "memoar_search",
-                    {"query": "ERR_WEBHOOK_5042", "strategy": "bm25", "top_k": 3},
+                    {
+                        "query": "ERR_WEBHOOK_5042",
+                        "strategy": "bm25",
+                        "top_k": 3,
+                        "transform": "none",
+                    },
                 )
                 assert not search_res.is_error
                 search_payload = json.loads(search_res.content[0].text)
                 assert search_payload["strategy"] == "bm25"
+                assert search_payload["transform"] == "none"
                 assert search_payload["results"][0]["source"] == "webhook-runbook.md"
 
                 doc_res = await session.call_tool(
@@ -119,6 +127,29 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 status_payload = json.loads(status_read.contents[0].text)
                 assert status_payload["indexed"] is True
                 assert status_payload["num_chunks"] == 1
+                assert "category" in status_payload["metadata_schema"]
+
+                filtered_hit = await session.call_tool(
+                    "memoar_search",
+                    {
+                        "query": "webhook timeout",
+                        "strategy": "bm25",
+                        "metadata_filter": "category=runbook",
+                    },
+                )
+                assert not filtered_hit.is_error
+                assert json.loads(filtered_hit.content[0].text)["top_k"] == 1
+
+                filtered_miss = await session.call_tool(
+                    "memoar_search",
+                    {
+                        "query": "webhook timeout",
+                        "strategy": "bm25",
+                        "metadata_filter": "category=recipes",
+                    },
+                )
+                assert not filtered_miss.is_error
+                assert json.loads(filtered_miss.content[0].text)["top_k"] == 0
 
                 doc_read = await session.read_resource("memoar://docs/webhook-runbook.md")
                 assert "ERR_WEBHOOK_5042" in doc_read.contents[0].text

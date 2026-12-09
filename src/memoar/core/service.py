@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from memoar.config import MemoarConfig
 from memoar.core.bm25 import BM25Index
+from memoar.core.chunking import SUPPORTED_DOC_EXTENSIONS, extract_pdf_text
 from memoar.core.conversation import SessionStore
 from memoar.core.embeddings import LocalEmbedder
 from memoar.core.generation import extract_citations
@@ -67,6 +68,7 @@ class MemoarService:
             reranker_model=self.config.reranker_model,
             bm25=self._bm25,
             reranker=self._reranker,
+            metadata_schema=index.metadata_schema,
         )
 
     def _resolve_doc_path(self, source: str) -> Path:
@@ -91,6 +93,11 @@ class MemoarService:
         strategy: str | None = None,
         top_k: int = 5,
         candidate_k: int = 12,
+        transform: str | None = None,
+        num_variations: int = 3,
+        self_query: bool = False,
+        metadata_filter: dict[str, Any] | str | None = None,
+        reference_date: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve ranked chunks from the local knowledge base without calling an LLM."""
         if not query.strip():
@@ -100,13 +107,48 @@ class MemoarService:
 
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
+        active_transform = transform or self.config.transform
+        ref_date = date.fromisoformat(reference_date) if reference_date else None
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
-        hits = qs.retrieve(
+        semantic_query, active_filter, allowed_indices = qs.resolve_filter_and_query(
             query,
-            top_k=top_k,
-            strategy=active_strategy,
-            candidate_k=candidate_k,
+            self_query=self_query,
+            metadata_filter=metadata_filter,
+            reference_date=ref_date,
+            ollama_model=self.config.ollama_model,
+            ollama_url=self.config.ollama_url,
         )
+        if allowed_indices is not None and not allowed_indices:
+            hits = []
+            transform_mode = "none"
+            transformed_queries: list[str] = []
+            hypothetical_doc: str | None = None
+        elif active_transform != "none":
+            hits, tr = qs.retrieve_transformed(
+                semantic_query,
+                transform=active_transform,
+                top_k=top_k,
+                strategy=active_strategy,
+                candidate_k=candidate_k,
+                num_variations=num_variations,
+                ollama_model=self.config.ollama_model,
+                ollama_url=self.config.ollama_url,
+                allowed_indices=allowed_indices,
+            )
+            transform_mode = tr.mode_applied
+            transformed_queries = list(tr.queries)
+            hypothetical_doc = tr.hypothetical_doc
+        else:
+            hits = qs.retrieve(
+                semantic_query,
+                top_k=top_k,
+                strategy=active_strategy,
+                candidate_k=candidate_k,
+                allowed_indices=allowed_indices,
+            )
+            transform_mode = "none"
+            transformed_queries = []
+            hypothetical_doc = None
         # Keep cached reranker reference if lazy-loaded during retrieve
         if qs._reranker is not None:
             self._reranker = qs._reranker
@@ -114,7 +156,13 @@ class MemoarService:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "query": query,
+            "semantic_query": semantic_query if (self_query or active_filter is not None) else None,
+            "applied_filter": active_filter.to_dict() if active_filter is not None else None,
+            "matched_chunk_count": len(allowed_indices) if allowed_indices is not None else None,
             "strategy": active_strategy,
+            "transform": transform_mode,
+            "transformed_queries": transformed_queries,
+            "hypothetical_doc": hypothetical_doc,
             "top_k": len(hits),
             "latency_ms": latency_ms,
             "results": [
@@ -125,6 +173,7 @@ class MemoarService:
                     "start_char": chunk.start_char,
                     "end_char": chunk.end_char,
                     "score": round(float(score), 6),
+                    "metadata": chunk.metadata,
                     "text": chunk.text,
                 }
                 for rank, (chunk, score) in enumerate(hits, start=1)
@@ -142,6 +191,11 @@ class MemoarService:
         llm: str = "ollama",
         session_id: str | None = None,
         rewrite_query: bool = True,
+        transform: str | None = None,
+        num_variations: int = 3,
+        self_query: bool = False,
+        metadata_filter: dict[str, Any] | str | None = None,
+        reference_date: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
@@ -151,7 +205,9 @@ class MemoarService:
 
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
+        active_transform = transform or self.config.transform
         active_model = model or self.config.ollama_model
+        ref_date = date.fromisoformat(reference_date) if reference_date else None
         memory = self._sessions.get_or_create(session_id) if session_id is not None else None
         history = memory.turns if memory is not None else None
 
@@ -166,6 +222,11 @@ class MemoarService:
             ollama_url=self.config.ollama_url,
             history=history,
             rewrite_query=rewrite_query,
+            transform=active_transform,
+            num_variations=num_variations,
+            self_query=self_query,
+            metadata_filter=metadata_filter,
+            reference_date=ref_date,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
@@ -183,6 +244,12 @@ class MemoarService:
         return {
             "question": question,
             "rewritten_query": result.rewritten_query,
+            "semantic_query": result.semantic_query,
+            "applied_filter": result.applied_filter,
+            "matched_chunk_count": result.matched_chunk_count,
+            "transform": result.transform_mode,
+            "transformed_queries": list(result.transformed_queries),
+            "hypothetical_doc": result.hypothetical_doc,
             "session_id": session_id.strip() if session_id is not None else None,
             "turn_count": len(memory) if memory is not None else 0,
             "strategy": active_strategy,
@@ -199,6 +266,7 @@ class MemoarService:
                     "start_char": chunk.start_char,
                     "end_char": chunk.end_char,
                     "score": round(float(score), 6),
+                    "metadata": chunk.metadata,
                     "text": chunk.text,
                 }
                 for rank, (chunk, score) in enumerate(result.retrieved, start=1)
@@ -276,8 +344,12 @@ class MemoarService:
         """List all indexed Markdown sources and chunk counts."""
         mtime = get_index_mtime(self.config.index_dir)
         if mtime is None:
-            md_files = (
-                sorted(p.name for p in self.config.data_dir.glob("*.md"))
+            doc_files = (
+                sorted(
+                    p.name
+                    for p in self.config.data_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in SUPPORTED_DOC_EXTENSIONS
+                )
                 if self.config.data_dir.is_dir()
                 else []
             )
@@ -285,9 +357,9 @@ class MemoarService:
                 "indexed": False,
                 "data_dir": str(self.config.data_dir),
                 "index_dir": str(self.config.index_dir),
-                "total_files": len(md_files),
+                "total_files": len(doc_files),
                 "total_chunks": 0,
-                "sources": [{"source": name, "chunk_count": 0} for name in md_files],
+                "sources": [{"source": name, "chunk_count": 0} for name in doc_files],
             }
 
         index = self._ensure_index_loaded()
@@ -306,9 +378,12 @@ class MemoarService:
         }
 
     def read_document(self, source: str) -> dict[str, Any]:
-        """Read full Markdown content of a document inside data_dir."""
+        """Read full text content of a Markdown or PDF document inside data_dir."""
         doc_path = self._resolve_doc_path(source)
-        content = doc_path.read_text(encoding="utf-8")
+        if doc_path.suffix.lower() == ".pdf":
+            content = extract_pdf_text(doc_path)
+        else:
+            content = doc_path.read_text(encoding="utf-8")
         return {
             "source": doc_path.name,
             "path": str(doc_path),
@@ -327,11 +402,13 @@ class MemoarService:
         num_files = 0
         num_chunks = 0
         active_model = self.config.embedding_model
+        metadata_schema: dict[str, Any] = {}
         if mtime is not None:
             index = self._ensure_index_loaded()
             num_files = len({chunk.source for chunk in index.chunks})
             num_chunks = len(index.chunks)
             active_model = index.model
+            metadata_schema = index.metadata_schema
 
         return {
             "indexed": mtime is not None,
@@ -339,11 +416,13 @@ class MemoarService:
             "index_dir": str(self.config.index_dir),
             "eval_dir": str(self.config.eval_dir),
             "strategy": self.config.strategy,
+            "transform": self.config.transform,
             "embedding_model": active_model,
             "reranker_model": self.config.reranker_model,
             "ollama_model": self.config.ollama_model,
             "ollama_url": self.config.ollama_url,
             "num_files": num_files,
             "num_chunks": num_chunks,
+            "metadata_schema": metadata_schema,
             "last_modified": last_modified,
         }

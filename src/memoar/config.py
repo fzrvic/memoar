@@ -9,6 +9,7 @@ from pathlib import Path
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 DEFAULT_STRATEGY = "hybrid-rerank"
+DEFAULT_TRANSFORM = "none"
 DEFAULT_OLLAMA_MODEL = "phi4-mini"
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 
@@ -76,6 +77,7 @@ class MemoarConfig:
     index_dir: Path
     eval_dir: Path
     strategy: str = DEFAULT_STRATEGY
+    transform: str = DEFAULT_TRANSFORM
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     reranker_model: str = DEFAULT_RERANKER_MODEL
     ollama_model: str = DEFAULT_OLLAMA_MODEL
@@ -89,6 +91,7 @@ class MemoarConfig:
         index_dir: Path | str | None = None,
         eval_dir: Path | str | None = None,
         strategy: str | None = None,
+        transform: str | None = None,
         embedding_model: str | None = None,
         reranker_model: str | None = None,
         ollama_model: str | None = None,
@@ -106,6 +109,11 @@ class MemoarConfig:
             strategy
             or os.environ.get("MEMOAR_STRATEGY", "").strip()
             or DEFAULT_STRATEGY
+        )
+        resolved_transform = (
+            transform
+            or os.environ.get("MEMOAR_TRANSFORM", "").strip()
+            or DEFAULT_TRANSFORM
         )
         resolved_embedding = (
             embedding_model
@@ -133,6 +141,7 @@ class MemoarConfig:
             index_dir=resolved_index,
             eval_dir=resolved_eval,
             strategy=resolved_strategy,
+            transform=resolved_transform,
             embedding_model=resolved_embedding,
             reranker_model=resolved_reranker,
             ollama_model=resolved_ollama_model,

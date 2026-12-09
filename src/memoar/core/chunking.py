@@ -1,21 +1,25 @@
-"""Document loading and fixed-size overlapping character chunking."""
+"""Document loading (Markdown & PDF) and fixed-size overlapping character chunking."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+SUPPORTED_DOC_EXTENSIONS = {".md", ".pdf"}
 
 
 @dataclass
 class Chunk:
-    """A single fixed-size text slice from a source Markdown document."""
+    """A single fixed-size text slice from a source Markdown or PDF document."""
 
     chunk_id: str
     source: str
     text: str
     start_char: int
     end_char: int
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the chunk to a JSON-compatible dictionary."""
@@ -24,13 +28,66 @@ class Chunk:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Chunk:
         """Deserialize a chunk from a dictionary loaded from JSON."""
+        raw_meta = data.get("metadata")
         return cls(
             chunk_id=str(data["chunk_id"]),
             source=str(data["source"]),
             text=str(data["text"]),
             start_char=int(data["start_char"]),
             end_char=int(data["end_char"]),
+            metadata=dict(raw_meta) if isinstance(raw_meta, dict) else {},
         )
+
+
+def extract_pdf_text(path: Path) -> str:
+    """Extract cleaned page text from a PDF file using PyMuPDF."""
+    import pymupdf
+
+    pages: list[str] = []
+    with pymupdf.open(path) as doc:
+        for page_num, page in enumerate(doc, start=1):
+            raw_text = page.get_text("text") or ""
+            # Rejoin words hyphenated across PDF line wraps and collapse blank lines.
+            cleaned = re.sub(r"-\n([a-z])", r"\1", raw_text)
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+            if cleaned:
+                pages.append(f"[Page {page_num}]\n{cleaned}")
+    return "\n\n".join(pages)
+
+
+def load_documents_with_metadata(data_dir: Path) -> list[tuple[str, str, dict[str, Any]]]:
+    """Read supported (*.md, *.pdf) files in data_dir with extracted frontmatter metadata."""
+    from memoar.core.metadata import parse_frontmatter
+
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"Data directory not found: {data_dir}")
+
+    doc_paths = sorted(
+        path
+        for path in data_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in SUPPORTED_DOC_EXTENSIONS
+    )
+    if not doc_paths:
+        raise FileNotFoundError(f"No Markdown (*.md) or PDF (*.pdf) files found in: {data_dir}")
+
+    documents: list[tuple[str, str, dict[str, Any]]] = []
+    for path in doc_paths:
+        if path.suffix.lower() == ".pdf":
+            text = extract_pdf_text(path)
+            meta: dict[str, Any] = {}
+        else:
+            raw = path.read_text(encoding="utf-8")
+            meta, text = parse_frontmatter(raw)
+        if text.strip():
+            documents.append((path.name, text, meta))
+    if not documents:
+        raise ValueError(f"No non-empty text extracted from files in: {data_dir}")
+    return documents
+
+
+def load_documents(data_dir: Path) -> list[tuple[str, str]]:
+    """Read all supported (*.md, *.pdf) files in data_dir sorted by filename."""
+    return [(name, text) for name, text, _meta in load_documents_with_metadata(data_dir)]
 
 
 def load_markdown_files(data_dir: Path) -> list[tuple[str, str]]:
@@ -53,6 +110,8 @@ def fixed_size_chunk(
     source: str,
     chunk_size: int = 400,
     overlap: int = 80,
+    *,
+    metadata: dict[str, Any] | None = None,
 ) -> list[Chunk]:
     """Split text into overlapping fixed-size character windows."""
     if chunk_size <= 0:
@@ -82,6 +141,7 @@ def fixed_size_chunk(
                     text=window,
                     start_char=start,
                     end_char=end,
+                    metadata=dict(metadata) if metadata else {},
                 )
             )
             chunk_idx += 1

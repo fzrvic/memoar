@@ -53,8 +53,9 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
     @server.tool(
         name="memoar_search",
         description=(
-            "Search the local Memoar Markdown knowledge base and return top-k ranked chunks "
-            "without invoking an LLM."
+            "Search the local Memoar Markdown/PDF knowledge base and return top-k ranked chunks. "
+            "Optionally pass transform ('none', 'multi-query', 'hyde', 'decompose', 'auto'), "
+            "self_query=True for LLM metadata filter extraction, or metadata_filter."
         ),
     )
     def memoar_search(
@@ -62,6 +63,11 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         strategy: str = "hybrid-rerank",
         top_k: int = 5,
         candidate_k: int = 12,
+        transform: str = "none",
+        num_variations: int = 3,
+        self_query: bool = False,
+        metadata_filter: dict[str, Any] | str | None = None,
+        reference_date: str | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.search(
@@ -69,6 +75,11 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 strategy=strategy,
                 top_k=top_k,
                 candidate_k=candidate_k,
+                transform=transform,
+                num_variations=num_variations,
+                self_query=self_query,
+                metadata_filter=metadata_filter,
+                reference_date=reference_date,
             )
         )
 
@@ -77,7 +88,8 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         description=(
             "Retrieve relevant context from the local knowledge base and generate a grounded "
             "answer with inline citations via local Ollama. Optionally pass session_id for "
-            "multi-turn conversational memory and standalone query rewriting."
+            "multi-turn conversational memory, transform for pre-retrieval query transformation, "
+            "and self_query / metadata_filter for structured metadata filtering."
         ),
     )
     def memoar_ask(
@@ -87,6 +99,11 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         model: str | None = None,
         session_id: str | None = None,
         rewrite_query: bool = True,
+        transform: str = "none",
+        num_variations: int = 3,
+        self_query: bool = False,
+        metadata_filter: dict[str, Any] | str | None = None,
+        reference_date: str | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ask(
@@ -97,6 +114,11 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 llm="ollama",
                 session_id=session_id,
                 rewrite_query=rewrite_query,
+                transform=transform,
+                num_variations=num_variations,
+                self_query=self_query,
+                metadata_filter=metadata_filter,
+                reference_date=reference_date,
             )
         )
 
@@ -131,8 +153,8 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
     @server.tool(
         name="memoar_ingest",
         description=(
-            "Re-index Markdown (*.md) files from data_dir into index_dir and refresh "
-            "in-memory retrieval caches."
+            "Re-index Markdown (*.md) and PDF (*.pdf) files from data_dir into index_dir and "
+            "refresh in-memory retrieval caches."
         ),
     )
     def memoar_ingest(
@@ -150,14 +172,14 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
 
     @server.tool(
         name="memoar_list_sources",
-        description="List all indexed Markdown source documents and their chunk counts.",
+        description="List all indexed Markdown and PDF source documents and their chunk counts.",
     )
     def memoar_list_sources() -> dict[str, Any]:
         return _run_stdout_safe(service.list_sources)
 
     @server.tool(
         name="memoar_read_document",
-        description="Read the full contents of a Markdown document inside the configured data directory.",
+        description="Read the extracted text contents of a Markdown or PDF document inside the configured data directory.",
     )
     def memoar_read_document(source: str) -> dict[str, Any]:
         return _run_stdout_safe(lambda: service.read_document(source))

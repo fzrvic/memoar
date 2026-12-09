@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +15,14 @@ from memoar.core.chunking import Chunk
 
 @dataclass
 class IndexData:
-    """Loaded vector index metadata, chunks, and embedding matrix."""
+    """Loaded vector index metadata, chunks, embedding matrix, and metadata schema."""
 
     model: str
     chunk_size: int
     overlap: int
     chunks: list[Chunk]
     embeddings: np.ndarray
+    metadata_schema: dict[str, Any] = field(default_factory=dict)
 
 
 def get_index_mtime(index_dir: Path) -> float | None:
@@ -40,6 +41,7 @@ def save_index(
     overlap: int,
     chunks: list[Chunk],
     embeddings: np.ndarray,
+    metadata_schema: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Persist chunks.json and embeddings.npy into index_dir."""
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -50,6 +52,7 @@ def save_index(
         "model": model,
         "chunk_size": chunk_size,
         "overlap": overlap,
+        "metadata_schema": metadata_schema or {},
         "chunks": [chunk.to_dict() for chunk in chunks],
     }
     chunks_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -68,10 +71,12 @@ def load_index(index_dir: Path) -> IndexData:
         )
 
     payload: dict[str, Any] = json.loads(chunks_path.read_text(encoding="utf-8"))
+    raw_schema = payload.get("metadata_schema")
     return IndexData(
         model=str(payload.get("model", DEFAULT_EMBEDDING_MODEL)),
         chunk_size=int(payload.get("chunk_size", 400)),
         overlap=int(payload.get("overlap", 80)),
         chunks=[Chunk.from_dict(item) for item in payload["chunks"]],
         embeddings=np.load(embeddings_path),
+        metadata_schema=dict(raw_schema) if isinstance(raw_schema, dict) else {},
     )

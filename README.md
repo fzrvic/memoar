@@ -1,13 +1,13 @@
 # Memoar — Local Progressive RAG Lab
 
-A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG**), running **100% locally with zero API keys** and managed as a `uv` Python package.
+A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG** + **#4 Query-Transformation RAG** + **#5 Metadata-Filtered / Self-Query RAG**), running **100% locally with zero API keys** and managed as a `uv` Python package.
 
 ## Concept Map
 
 | Roadmap Concept | File | What It Does |
 | --- | --- | --- |
 | Portable Config & Paths | [`src/memoar/config.py`](src/memoar/config.py) | Resolves `MEMOAR_*` / `OLLAMA_*` env vars, repo checkout, or `~/.local/share/memoar` |
-| Document Loading & Chunking | [`src/memoar/core/chunking.py`](src/memoar/core/chunking.py) | Reads `*.md` files from `data/` and slices fixed-size overlapping character windows |
+| Document Loading & Chunking | [`src/memoar/core/chunking.py`](src/memoar/core/chunking.py) | Reads `*.md` and `*.pdf` (PyMuPDF) files and slices fixed-size overlapping character windows |
 | Dense Embeddings & Cosine | [`src/memoar/core/embeddings.py`](src/memoar/core/embeddings.py) | Encodes chunks/queries with `sentence-transformers/all-MiniLM-L6-v2` and computes NumPy cosine similarity |
 | Sparse BM25 Keyword Search | [`src/memoar/core/bm25.py`](src/memoar/core/bm25.py) | Okapi BM25 scorer preserving exact error codes (`ERR_UPSTREAM_5024`) and CLI flags (`--rollback-on-5xx`) |
 | RRF & Cross-Encoder Reranker | [`src/memoar/core/rerank.py`](src/memoar/core/rerank.py) | Fuses dense + BM25 via Reciprocal Rank Fusion and reranks with `cross-encoder/ms-marco-MiniLM-L-6-v2` |
@@ -16,9 +16,11 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 | Retrieval & Grounded Prompting | [`src/memoar/core/retrieval.py`](src/memoar/core/retrieval.py), [`src/memoar/core/generation.py`](src/memoar/core/generation.py) | Supports `--strategy naive \| bm25 \| hybrid \| hybrid-rerank` + `phi4-mini` via Ollama |
 | Long-Lived Service Facade | [`src/memoar/core/service.py`](src/memoar/core/service.py) | Caches models/index with `chunks.json` `mtime` auto-reload, LRU sessions, and path-traversal guards |
 | Conversation Memory & Rewriter | [`src/memoar/core/conversation.py`](src/memoar/core/conversation.py) | Dual-bounded sliding window (`max_turns`, `max_chars`), `SessionStore`, and `phi4-mini` standalone query rewriting |
-| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, and `compare_conversational` (stateless vs. rewritten follow-ups) |
+| Query Transformations | [`src/memoar/core/query_transform.py`](src/memoar/core/query_transform.py) | Pre-retrieval Multi-Query expansion (RRF), **HyDE** (Hypothetical Document Embeddings), Decomposition, and `auto` routing |
+| Metadata & Self-Query Filtering | [`src/memoar/core/metadata.py`](src/memoar/core/metadata.py) | YAML frontmatter parsing, schema inference, Filter AST (`--filter`), and `phi4-mini` JSON self-query (`--self-query`) |
+| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, `compare_conversational`, `compare_transforms`, and `compare_self_query` |
 | Standardized Benchmark Eval | [`src/memoar/core/eval.py`](src/memoar/core/eval.py) | Pulls a cached RAGBench slice and scores retrieval + `phi4-mini` LLM-as-a-judge |
-| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_tfidf`, `memoar compare_hybrid`, `memoar compare_conversational`, `memoar eval`, and `memoar mcp` |
+| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_tfidf`, `memoar compare_hybrid`, `memoar compare_conversational`, `memoar compare_transforms`, `memoar compare_self_query`, `memoar eval`, and `memoar mcp` |
 | Local MCP Stdio Server | [`src/memoar/mcp_server.py`](src/memoar/mcp_server.py) | Exposes `memoar-mcp` (`memoar_search`, `memoar_ask`, `memoar_session`, `memoar_ingest`, `memoar_list_sources`, `memoar_read_document`) |
 
 ## Architecture Docs
@@ -26,6 +28,10 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 - [01 — Naive (Basic) RAG Architecture](docs/01-naive-rag.md)
 - [02 — Hybrid Search + Reranking RAG Architecture](docs/02-hybrid-search-reranking.md)
 - [03 — Conversational RAG Architecture](docs/03-conversational-rag.md)
+- [04 — Query-Transformation RAG Architecture (*Research Paper Explorer*)](docs/04-query-transformation-rag.md)
+- [05 — Metadata-Filtered / Self-Query RAG Architecture (*Recipe & Expense Assistants*)](docs/05-metadata-filtered-self-query-rag.md)
+- [05 — Implementation Plan](docs/05-metadata-filtered-self-query-rag-plan.md)
+- [Query Transformation Guide (Multi-Query, HyDE, Decomposition & Auto)](docs/query-transformation-guide.md)
 - [Query Rewriting & Structured Prompting Guide](docs/query-rewriting-prompt-guide.md)
 - [Evaluation Metrics Guide](docs/evaluation-metrics.md)
 - [Local MCP Rearchitecture & Packaging Plan](docs/mcp-architecture-plan.md)
@@ -56,6 +62,15 @@ uv run memoar query "How do we prevent duplicate charges when retrying after ERR
 uv run memoar query "How do I bounce nginx without dropping traffic?" --strategy naive
 ```
 
+**Research Paper Explorer (arXiv PDFs + Query Transformations):**
+
+```bash
+uv run python scripts/download_papers.py
+uv run memoar ingest --data-dir papers --index-dir index_papers
+uv run memoar query "how to fix bad search queries before looking up documents" --index-dir index_papers --transform hyde
+uv run memoar query "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens" --index-dir index_papers --transform decompose --top-k 4
+```
+
 Start an interactive multi-turn Q&A loop (supports `/history`, `/clear`, `/help`, `--max-turns`, `--no-rewrite`, `--no-history`):
 
 ```bash
@@ -76,9 +91,11 @@ uv run memoar query "When is a postmortem due?"
 uv run memoar compare_tfidf
 uv run memoar compare_hybrid
 uv run memoar compare_conversational
+uv run memoar compare_transforms --index-dir index_papers
+uv run memoar compare_self_query --index-dir index_expenses
 ```
 
-*(Aliases `compare-tfidf`, `compare-hybrid`, and `compare-conversational` are also supported.)*
+*(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, and `compare-self-query` are also supported.)*
 
 ### 4. Run Standardized Benchmark Evaluation (RAGBench TechQA)
 

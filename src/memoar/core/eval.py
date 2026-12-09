@@ -110,6 +110,7 @@ class EvalSummary:
     crag_score: float | None
     results_path: Path
     results: list[QuestionEvalResult]
+    transform: str = "none"
 
 
 def _normalize(text: str) -> str:
@@ -381,6 +382,7 @@ def run_eval(
     top_k: int = 3,
     strategy: str = "hybrid-rerank",
     candidate_k: int = 20,
+    transform: str = "none",
     embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
@@ -419,9 +421,23 @@ def run_eval(
         if on_progress is not None:
             on_progress(idx, total, q.question_id)
 
-        retrieved = service.retrieve(
-            q.question, top_k=top_k, strategy=strategy, candidate_k=candidate_k
-        )
+        res = None
+        if transform != "none":
+            res = service.ask(
+                q.question,
+                top_k=top_k,
+                strategy=strategy,
+                candidate_k=candidate_k,
+                llm=("none" if retrieval_only else "ollama"),
+                ollama_model=ollama_model,
+                ollama_url=ollama_url,
+                transform=transform,
+            )
+            retrieved = res.retrieved
+        else:
+            retrieved = service.retrieve(
+                q.question, top_k=top_k, strategy=strategy, candidate_k=candidate_k
+            )
         answerable = bool(q.expected_sources)
 
         doc_recall: float | None = None
@@ -455,15 +471,16 @@ def run_eval(
         judge_reason = ""
 
         if not retrieval_only:
-            res = service.ask(
-                q.question,
-                top_k=top_k,
-                strategy=strategy,
-                candidate_k=candidate_k,
-                llm="ollama",
-                ollama_model=ollama_model,
-                ollama_url=ollama_url,
-            )
+            if res is None:
+                res = service.ask(
+                    q.question,
+                    top_k=top_k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                    llm="ollama",
+                    ollama_model=ollama_model,
+                    ollama_url=ollama_url,
+                )
             if res.llm_answer is None:
                 raise RuntimeError(
                     res.ollama_error
@@ -566,13 +583,15 @@ def run_eval(
         crag_score=crag_avg,
         results_path=results_path,
         results=results,
+        transform=transform,
     )
 
     serialized = asdict(summary)
     serialized["results_path"] = str(results_path)
     encoded = json.dumps(serialized, indent=2)
     results_path.write_text(encoded, encoding="utf-8")
-    (resolved_eval_dir / f"results_{strategy}.json").write_text(encoded, encoding="utf-8")
+    result_slug = f"{strategy}_{transform}" if transform != "none" else strategy
+    (resolved_eval_dir / f"results_{result_slug}.json").write_text(encoded, encoding="utf-8")
     return summary
 
 
@@ -582,7 +601,7 @@ def format_eval_report(summary: EvalSummary) -> str:
         "\nStandardized RAG Benchmark Report",
         "=" * 78,
         f"Dataset         : {summary.dataset} ({summary.subset} / {summary.split})",
-        f"Strategy        : {summary.strategy} (candidate_k={summary.candidate_k})",
+        f"Strategy        : {summary.strategy} (candidate_k={summary.candidate_k}, transform={summary.transform})",
         (
             f"Questions       : {summary.num_questions} "
             f"({summary.num_answerable} answerable, {summary.num_unanswerable} unanswerable)"

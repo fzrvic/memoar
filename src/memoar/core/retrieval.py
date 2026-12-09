@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -19,6 +20,14 @@ from memoar.core.chunking import Chunk
 from memoar.core.conversation import rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama
+from memoar.core.metadata import (
+    FilterGroup,
+    extract_self_query,
+    filter_chunk_indices,
+    infer_metadata_schema,
+    parse_filter_expression,
+)
+from memoar.core.query_transform import QUERY_TRANSFORMS, TransformResult, transform_query
 from memoar.core.rerank import CrossEncoderReranker, reciprocal_rank_fusion
 from memoar.core.store import load_index
 
@@ -55,6 +64,7 @@ class QueryService:
         reranker_model: str = DEFAULT_RERANKER_MODEL,
         bm25: BM25Index | None = None,
         reranker: CrossEncoderReranker | None = None,
+        metadata_schema: dict[str, Any] | None = None,
     ) -> None:
         self.chunks = chunks
         self.embeddings = embeddings
@@ -62,6 +72,9 @@ class QueryService:
         self.bm25 = bm25 if bm25 is not None else BM25Index.from_chunks(chunks)
         self.reranker_model = reranker_model
         self._reranker: CrossEncoderReranker | None = reranker
+        self.metadata_schema: dict[str, Any] = (
+            dict(metadata_schema) if metadata_schema is not None else infer_metadata_schema(chunks)
+        )
 
     def _get_reranker(self) -> CrossEncoderReranker:
         if self._reranker is None or self._reranker.model_name != self.reranker_model:
@@ -86,7 +99,106 @@ class QueryService:
             embeddings=index.embeddings,
             embedder=embedder,
             reranker_model=reranker_model,
+            metadata_schema=index.metadata_schema,
         )
+
+    def _retrieve_indices(
+        self,
+        question: str,
+        *,
+        top_k: int = 3,
+        strategy: str = "hybrid-rerank",
+        candidate_k: int = 20,
+        rrf_k: int = 60,
+        dense_query: str | None = None,
+        rerank_query: str | None = None,
+        allowed_indices: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        """Retrieve top-k (chunk_idx, score) pairs using the requested strategy."""
+        if strategy not in RETRIEVAL_STRATEGIES:
+            raise ValueError(
+                f"Unknown retrieval strategy '{strategy}'. Choose from {RETRIEVAL_STRATEGIES}."
+            )
+        if not self.chunks:
+            return []
+        if allowed_indices is not None and not allowed_indices:
+            return []
+
+        eligible_count = len(allowed_indices) if allowed_indices is not None else len(self.chunks)
+        k = max(1, min(top_k, eligible_count))
+        if strategy == "bm25":
+            bm25_scores = self.bm25.score_all(question)
+            if allowed_indices is not None:
+                ranked = sorted(allowed_indices, key=lambda idx: float(bm25_scores[idx]), reverse=True)[:k]
+                return [(int(idx), float(bm25_scores[idx])) for idx in ranked]
+            top_indices = np.argsort(bm25_scores)[::-1][:k]
+            return [(int(idx), float(bm25_scores[int(idx)])) for idx in top_indices]
+
+        if self.embedder is None:
+            raise RuntimeError("LocalEmbedder is required for dense and hybrid retrieval.")
+
+        dense_text = dense_query if dense_query is not None else question
+        query_vec = self.embedder.embed_query(dense_text)
+        dense_scores = cosine_similarity(query_vec, self.embeddings)
+
+        if strategy == "naive":
+            if allowed_indices is not None:
+                ranked = sorted(allowed_indices, key=lambda idx: float(dense_scores[idx]), reverse=True)[:k]
+                return [(int(idx), float(dense_scores[idx])) for idx in ranked]
+            top_indices = np.argsort(dense_scores)[::-1][:k]
+            return [(int(idx), float(dense_scores[int(idx)])) for idx in top_indices]
+
+        pool = min(max(candidate_k, k), eligible_count)
+        if allowed_indices is not None:
+            dense_ranked = sorted(allowed_indices, key=lambda idx: float(dense_scores[idx]), reverse=True)[:pool]
+            bm25_scores = self.bm25.score_all(question)
+            bm25_ranked = [
+                idx
+                for idx in sorted(allowed_indices, key=lambda idx: float(bm25_scores[idx]), reverse=True)[:pool]
+                if bm25_scores[idx] > 0
+            ]
+        else:
+            dense_ranked = [int(i) for i in np.argsort(dense_scores)[::-1][:pool]]
+            bm25_scores = self.bm25.score_all(question)
+            bm25_ranked = [
+                int(i) for i in np.argsort(bm25_scores)[::-1][:pool] if bm25_scores[int(i)] > 0
+            ]
+
+        fused = reciprocal_rank_fusion([dense_ranked, bm25_ranked], k=rrf_k)
+        if strategy == "hybrid":
+            return fused[:k]
+
+        candidate_indices = [idx for idx, _score in fused[:pool]]
+        candidates = [self.chunks[idx] for idx in candidate_indices]
+        chunk_to_idx = {id(self.chunks[idx]): idx for idx in candidate_indices}
+        reranked = self._get_reranker().rerank(
+            rerank_query if rerank_query is not None else question,
+            candidates,
+            top_k=k,
+        )
+        return [(chunk_to_idx[id(chunk)], score) for chunk, score in reranked]
+
+    @staticmethod
+    def _round_robin_merge(
+        per_query_hits: list[list[tuple[int, float]]],
+        *,
+        top_k: int,
+    ) -> list[tuple[int, float]]:
+        """Interleave unique chunk indices across sub-question result lists."""
+        merged: list[tuple[int, float]] = []
+        seen: set[int] = set()
+        max_len = max((len(hits) for hits in per_query_hits), default=0)
+        for rank in range(max_len):
+            for hits in per_query_hits:
+                if rank >= len(hits):
+                    continue
+                idx, score = hits[rank]
+                if idx not in seen:
+                    seen.add(idx)
+                    merged.append((idx, score))
+                    if len(merged) >= top_k:
+                        return merged
+        return merged
 
     def retrieve(
         self,
@@ -96,43 +208,164 @@ class QueryService:
         strategy: str = "hybrid-rerank",
         candidate_k: int = 20,
         rrf_k: int = 60,
+        allowed_indices: set[int] | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Retrieve top-k chunks using naive, bm25, hybrid (RRF), or hybrid-rerank."""
-        if strategy not in RETRIEVAL_STRATEGIES:
+        hits = self._retrieve_indices(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            rrf_k=rrf_k,
+            allowed_indices=allowed_indices,
+        )
+        return [(self.chunks[idx], score) for idx, score in hits]
+
+    def retrieve_transformed(
+        self,
+        question: str,
+        *,
+        transform: str = "none",
+        top_k: int = 3,
+        strategy: str = "hybrid-rerank",
+        candidate_k: int = 20,
+        rrf_k: int = 60,
+        num_variations: int = 3,
+        max_subquestions: int = 4,
+        ollama_model: str = DEFAULT_OLLAMA_MODEL,
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+        allowed_indices: set[int] | None = None,
+    ) -> tuple[list[tuple[Chunk, float]], TransformResult]:
+        """Transform a query (multi-query, HyDE, decompose, or auto) and retrieve top-k chunks."""
+        if transform not in QUERY_TRANSFORMS:
             raise ValueError(
-                f"Unknown retrieval strategy '{strategy}'. Choose from {RETRIEVAL_STRATEGIES}."
+                f"Unknown query transform '{transform}'. Choose from {QUERY_TRANSFORMS}."
             )
-        if not self.chunks:
-            return []
 
-        k = max(1, min(top_k, len(self.chunks)))
-        if strategy == "bm25":
-            bm25_scores = self.bm25.score_all(question)
-            top_indices = np.argsort(bm25_scores)[::-1][:k]
-            return [(self.chunks[int(idx)], float(bm25_scores[int(idx)])) for idx in top_indices]
+        tr = transform_query(
+            question,
+            mode=transform,
+            num_variations=num_variations,
+            max_subquestions=max_subquestions,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+        )
+        if not self.chunks or (allowed_indices is not None and not allowed_indices):
+            return [], tr
 
-        if self.embedder is None:
-            raise RuntimeError("LocalEmbedder is required for dense and hybrid retrieval.")
+        eligible_count = len(allowed_indices) if allowed_indices is not None else len(self.chunks)
+        k = max(1, min(top_k, eligible_count))
+        if tr.mode_applied == "none":
+            return (
+                self.retrieve(
+                    question,
+                    top_k=k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                    rrf_k=rrf_k,
+                    allowed_indices=allowed_indices,
+                ),
+                tr,
+            )
 
-        if strategy == "naive":
-            return retrieve_top_k(question, self.embedder, self.chunks, self.embeddings, k)
+        if tr.mode_applied == "hyde":
+            bm25_q = (
+                f"{question} {tr.hypothetical_doc}"
+                if strategy == "bm25" and tr.hypothetical_doc
+                else question
+            )
+            hits = self._retrieve_indices(
+                bm25_q,
+                top_k=k,
+                strategy=strategy,
+                candidate_k=candidate_k,
+                rrf_k=rrf_k,
+                dense_query=tr.hypothetical_doc or question,
+                rerank_query=question,
+                allowed_indices=allowed_indices,
+            )
+            return [(self.chunks[idx], score) for idx, score in hits], tr
 
-        pool = min(max(candidate_k, k), len(self.chunks))
-        query_vec = self.embedder.embed_query(question)
-        dense_scores = cosine_similarity(query_vec, self.embeddings)
-        dense_ranked = [int(i) for i in np.argsort(dense_scores)[::-1][:pool]]
+        if tr.mode_applied == "multi-query":
+            pool = min(max(candidate_k, k), eligible_count)
+            base_strategy = "hybrid" if strategy == "hybrid-rerank" else strategy
+            ranked_lists = [
+                [
+                    idx
+                    for idx, _score in self._retrieve_indices(
+                        variant,
+                        top_k=pool,
+                        strategy=base_strategy,
+                        candidate_k=candidate_k,
+                        rrf_k=rrf_k,
+                        allowed_indices=allowed_indices,
+                    )
+                ]
+                for variant in tr.queries
+            ]
+            fused = reciprocal_rank_fusion(ranked_lists, k=rrf_k)
+            if strategy == "hybrid-rerank":
+                candidates = [self.chunks[idx] for idx, _score in fused[:pool]]
+                return self._get_reranker().rerank(question, candidates, top_k=k), tr
+            return [(self.chunks[idx], score) for idx, score in fused[:k]], tr
 
-        bm25_scores = self.bm25.score_all(question)
-        bm25_ranked = [
-            int(i) for i in np.argsort(bm25_scores)[::-1][:pool] if bm25_scores[int(i)] > 0
+        # mode_applied == "decompose": retrieve per sub-question and merge round-robin.
+        per_sub_hits = [
+            self._retrieve_indices(
+                sub_q,
+                top_k=k,
+                strategy=strategy,
+                candidate_k=candidate_k,
+                rrf_k=rrf_k,
+                allowed_indices=allowed_indices,
+            )
+            for sub_q in tr.queries
         ]
+        merged = self._round_robin_merge(per_sub_hits, top_k=k)
+        return [(self.chunks[idx], score) for idx, score in merged], tr
 
-        fused = reciprocal_rank_fusion([dense_ranked, bm25_ranked], k=rrf_k)
-        if strategy == "hybrid":
-            return [(self.chunks[idx], score) for idx, score in fused[:k]]
+    def resolve_filter_and_query(
+        self,
+        question: str,
+        *,
+        self_query: bool = False,
+        metadata_filter: FilterGroup | dict[str, Any] | str | None = None,
+        reference_date: date | None = None,
+        ollama_model: str = DEFAULT_OLLAMA_MODEL,
+        ollama_url: str = DEFAULT_OLLAMA_URL,
+    ) -> tuple[str, FilterGroup | None, set[int] | None]:
+        """Resolve explicit or LLM-extracted metadata filters and matching chunk indices."""
+        explicit_group: FilterGroup | None = None
+        if metadata_filter is not None:
+            parsed = parse_filter_expression(metadata_filter)
+            if not parsed.is_empty():
+                explicit_group = parsed
 
-        candidates = [self.chunks[idx] for idx, _score in fused[:pool]]
-        return self._get_reranker().rerank(question, candidates, top_k=k)
+        semantic_query = question
+        sq_group: FilterGroup | None = None
+        if self_query and self.metadata_schema:
+            plan = extract_self_query(
+                question,
+                self.metadata_schema,
+                reference_date=reference_date,
+                ollama_model=ollama_model,
+                ollama_url=ollama_url,
+            )
+            semantic_query = plan.semantic_query or question
+            sq_group = plan.filter
+
+        if explicit_group is not None and sq_group is not None:
+            active_filter: FilterGroup | None = FilterGroup(
+                logic="and", conditions=[explicit_group, sq_group]
+            )
+        else:
+            active_filter = explicit_group or sq_group
+
+        if active_filter is None or active_filter.is_empty():
+            return semantic_query, None, None
+
+        allowed = filter_chunk_indices(self.chunks, active_filter)
+        return semantic_query, active_filter, allowed
 
     def ask(
         self,
@@ -147,6 +380,11 @@ class QueryService:
         history: Sequence[ConversationTurn] | str | None = None,
         rewrite_query: bool = True,
         include_history_in_prompt: bool = True,
+        transform: str = "none",
+        num_variations: int = 3,
+        self_query: bool = False,
+        metadata_filter: FilterGroup | dict[str, Any] | str | None = None,
+        reference_date: date | None = None,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via Ollama."""
         if history is None:
@@ -169,9 +407,49 @@ class QueryService:
             if candidate and candidate != question.strip():
                 rewritten_query = candidate
 
-        retrieved = self.retrieve(
-            search_query, top_k=top_k, strategy=strategy, candidate_k=candidate_k
+        semantic_query, active_filter, allowed_indices = self.resolve_filter_and_query(
+            search_query,
+            self_query=self_query and (llm in ("auto", "ollama")),
+            metadata_filter=metadata_filter,
+            reference_date=reference_date,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
         )
+        matched_chunk_count = len(allowed_indices) if allowed_indices is not None else None
+        applied_filter_dict = active_filter.to_dict() if active_filter is not None else None
+
+        if allowed_indices is not None and not allowed_indices:
+            retrieved: list[tuple[Chunk, float]] = []
+            transform_mode = "none"
+            transformed_queries: list[str] = []
+            hypothetical_doc: str | None = None
+        elif transform != "none":
+            retrieved, tr = self.retrieve_transformed(
+                semantic_query,
+                transform=transform,
+                top_k=top_k,
+                strategy=strategy,
+                candidate_k=candidate_k,
+                num_variations=num_variations,
+                ollama_model=ollama_model,
+                ollama_url=ollama_url,
+                allowed_indices=allowed_indices,
+            )
+            transform_mode = tr.mode_applied
+            transformed_queries = list(tr.queries)
+            hypothetical_doc = tr.hypothetical_doc
+        else:
+            retrieved = self.retrieve(
+                semantic_query,
+                top_k=top_k,
+                strategy=strategy,
+                candidate_k=candidate_k,
+                allowed_indices=allowed_indices,
+            )
+            transform_mode = "none"
+            transformed_queries = []
+            hypothetical_doc = None
+
         prompt = build_grounded_prompt(
             question,
             retrieved,
@@ -180,7 +458,10 @@ class QueryService:
 
         llm_answer: str | None = None
         ollama_error: str | None = None
-        if llm in ("auto", "ollama"):
+        if not retrieved and active_filter is not None:
+            if llm in ("auto", "ollama"):
+                llm_answer = "No indexed documents match the requested metadata filters."
+        elif llm in ("auto", "ollama"):
             llm_answer, err = call_ollama(prompt, ollama_model, ollama_url)
             if llm_answer is None and err is not None:
                 if llm == "ollama" or err.startswith("[!] Ollama returned HTTP"):
@@ -194,4 +475,10 @@ class QueryService:
             ollama_error=ollama_error,
             strategy=strategy,
             rewritten_query=rewritten_query,
+            transform_mode=transform_mode,
+            transformed_queries=transformed_queries,
+            hypothetical_doc=hypothetical_doc,
+            semantic_query=semantic_query if (self_query or active_filter is not None) else None,
+            applied_filter=applied_filter_dict,
+            matched_chunk_count=matched_chunk_count,
         )

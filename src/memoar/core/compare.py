@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -13,6 +15,7 @@ from memoar.core.chunking import Chunk
 from memoar.core.conversation import ConversationMemory, rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import extract_citations
+from memoar.core.query_transform import TransformResult
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 from memoar.core.store import load_index
 
@@ -36,6 +39,30 @@ CONVERSATIONAL_CURATED_DIALOGUE: list[tuple[str, str]] = [
     ("What happens if two candidates split the vote?", "distributed-systems-lecture.md"),
     ("How does it decide when a log entry is committed?", "distributed-systems-lecture.md"),
 ]
+
+TRANSFORM_CURATED_QUERIES: list[tuple[str, list[str], str]] = [
+    (
+        "how to fix bad search queries before looking up documents",
+        ["2305.14283_rewrite_retrieve_read.pdf"],
+        "vague",
+    ),
+    (
+        "zero-shot dense retrieval by writing a fake answer passage to embed instead of the user prompt",
+        ["2212.10496_hyde.pdf"],
+        "hyde",
+    ),
+    (
+        "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens to critique retrieved passages",
+        ["2005.11401_rag.pdf", "2310.11511_self_rag.pdf"],
+        "multi-part",
+    ),
+    (
+        "How does Rewrite-Retrieve-Read train its query rewriter with reinforcement learning and how does HyDE avoid task-specific training?",
+        ["2305.14283_rewrite_retrieve_read.pdf", "2212.10496_hyde.pdf"],
+        "multi-part",
+    ),
+]
+TRANSFORM_MODES = ("none", "multi-query", "hyde", "decompose")
 
 
 @dataclass
@@ -570,4 +597,386 @@ def format_conversational_comparison_report(report: ConversationalComparisonRepo
             f"  Conversational -> Doc Recall@{k}: {report.followup_conversational_recall:.4f} | MRR@{k}: {report.followup_conversational_mrr:.4f}",
         ]
     )
+    return "\n".join(lines)
+
+
+
+@dataclass
+class TransformModeResult:
+    """Retrieval results and metrics for a single transform mode on one query."""
+
+    mode: str
+    hits: list[RankedChunk]
+    doc_recall: float
+    mrr: float
+    transform_result: TransformResult | None = None
+
+
+@dataclass
+class TransformQueryComparison:
+    """Side-by-side comparison across none, multi-query, hyde, and decompose for one query."""
+
+    question: str
+    expected_sources: list[str]
+    category: str
+    by_mode: dict[str, TransformModeResult]
+
+
+@dataclass
+class TransformComparisonReport:
+    """Empirical comparison of pre-retrieval query transformations on Research Paper Explorer."""
+
+    items: list[TransformQueryComparison]
+    strategy: str
+    top_k: int
+    ollama_model: str
+    avg_doc_recall: dict[str, float]
+    avg_mrr: dict[str, float]
+
+
+def _multi_doc_recall(hits: list[RankedChunk], expected_sources: list[str]) -> float:
+    if not expected_sources:
+        return 0.0
+    expected = set(expected_sources)
+    retrieved = {match.chunk.source for match in hits}
+    return len(expected & retrieved) / len(expected)
+
+
+def _multi_doc_mrr(hits: list[RankedChunk], expected_sources: list[str]) -> float:
+    expected = set(expected_sources)
+    for rank, match in enumerate(hits, start=1):
+        if match.chunk.source in expected:
+            return 1.0 / rank
+    return 0.0
+
+
+def run_transform_comparison(
+    *,
+    index_dir: Path | None = None,
+    queries: list[tuple[str, list[str], str]] = TRANSFORM_CURATED_QUERIES,
+    strategy: str = "hybrid-rerank",
+    top_k: int = 4,
+    candidate_k: int = 20,
+    num_variations: int = 3,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+) -> TransformComparisonReport:
+    """Compare none vs. multi-query vs. hyde vs. decompose on curated research paper queries."""
+    service = QueryService.from_index_dir(index_dir)
+    items: list[TransformQueryComparison] = []
+
+    for question, expected_sources, category in queries:
+        by_mode: dict[str, TransformModeResult] = {}
+        for mode in TRANSFORM_MODES:
+            if mode == "none":
+                raw_hits = service.retrieve(
+                    question,
+                    top_k=top_k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                )
+                tr = None
+            else:
+                raw_hits, tr = service.retrieve_transformed(
+                    question,
+                    transform=mode,
+                    top_k=top_k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                    num_variations=num_variations,
+                    ollama_model=ollama_model,
+                    ollama_url=ollama_url,
+                )
+            ranked = [RankedChunk(chunk, score) for chunk, score in raw_hits]
+            by_mode[mode] = TransformModeResult(
+                mode=mode,
+                hits=ranked,
+                doc_recall=_multi_doc_recall(ranked, expected_sources),
+                mrr=_multi_doc_mrr(ranked, expected_sources),
+                transform_result=tr,
+            )
+
+        items.append(
+            TransformQueryComparison(
+                question=question,
+                expected_sources=list(expected_sources),
+                category=category,
+                by_mode=by_mode,
+            )
+        )
+
+    n = len(items) or 1
+    avg_doc_recall = {
+        mode: sum(item.by_mode[mode].doc_recall for item in items) / n
+        for mode in TRANSFORM_MODES
+    }
+    avg_mrr = {
+        mode: sum(item.by_mode[mode].mrr for item in items) / n
+        for mode in TRANSFORM_MODES
+    }
+    return TransformComparisonReport(
+        items=items,
+        strategy=strategy,
+        top_k=top_k,
+        ollama_model=ollama_model,
+        avg_doc_recall=avg_doc_recall,
+        avg_mrr=avg_mrr,
+    )
+
+
+def format_transform_comparison_report(report: TransformComparisonReport) -> str:
+    """Format a TransformComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Query-Transformation RAG Comparison [strategy={report.strategy}, top_k={report.top_k}, model={report.ollama_model}]",
+        "=" * 78,
+    ]
+    for idx, item in enumerate(report.items, start=1):
+        lines.append(
+            f"\n[{idx}] ({item.category}) {item.question}\n"
+            f"    Expected: {', '.join(item.expected_sources)}"
+        )
+        for mode in TRANSFORM_MODES:
+            res = item.by_mode[mode]
+            lines.append(
+                f"  [{mode}] DocRecall@{report.top_k}={res.doc_recall:.2f} | MRR@{report.top_k}={res.mrr:.4f}"
+            )
+            tr = res.transform_result
+            if tr is not None:
+                if tr.hypothetical_doc:
+                    lines.append(f"    HyDE: {snippet(tr.hypothetical_doc, limit=110)}")
+                elif tr.queries:
+                    lines.append(f"    Queries ({len(tr.queries)}): {' | '.join(tr.queries)}")
+            for rank, match in enumerate(res.hits, start=1):
+                lines.append(
+                    f"    {rank}. score={match.score:.4f} | {match.chunk.chunk_id} | {snippet(match.chunk.text)}"
+                )
+
+    k = report.top_k
+    lines.extend(["\n" + "=" * 78, f"Summary Metrics ({len(report.items)} Queries):"])
+    for mode in TRANSFORM_MODES:
+        lines.append(
+            f"  {mode:<12} -> Doc Recall@{k}: {report.avg_doc_recall[mode]:.4f} | MRR@{k}: {report.avg_mrr[mode]:.4f}"
+        )
+    return "\n".join(lines)
+
+
+SELF_QUERY_RECIPE_QUERIES: list[tuple[str, list[str], str]] = [
+    (
+        "Show vegan pasta recipes under 30 minutes",
+        ["garlic-broccoli-vegan-pasta.md", "lemon-herb-chickpea-pasta.md"],
+        "dietary~vegan & category=pasta & prep_minutes<30",
+    ),
+    (
+        "Quick gluten-free desserts under 350 calories",
+        ["chia-coconut-berry-pudding.md"],
+        "dietary~gluten-free & category=dessert & calories<350",
+    ),
+    (
+        "Mediterranean dishes by Nadia Karim under 30 minutes",
+        ["lemon-herb-chickpea-pasta.md", "chia-coconut-berry-pudding.md"],
+        "cuisine=mediterranean & author=Nadia Karim & prep_minutes<30",
+    ),
+]
+
+SELF_QUERY_EXPENSE_QUERIES: list[tuple[str, list[str], str]] = [
+    (
+        "Travel receipts over $50 from last month",
+        ["2026-11-14-skyline-rail.md", "2026-11-06-aerojet-flight.md"],
+        "category=travel & amount>50 & date in 2026-11",
+    ),
+    (
+        "Non-reimbursable software expenses over $100",
+        ["2026-11-01-cloudbench-saas.md"],
+        "reimbursable=false & category=software & amount>100",
+    ),
+    (
+        "Reimbursable meals or lodging from November 2026",
+        ["2026-11-15-harbor-bistro.md", "2026-11-14-grandview-hotel.md"],
+        "reimbursable=true & category in [meals, lodging] & date in 2026-11",
+    ),
+]
+
+
+@dataclass
+class SelfQueryModeResult:
+    """Retrieval results and constraint/ranking metrics for one mode (unfiltered vs self-query)."""
+
+    mode: str
+    hits: list[RankedChunk]
+    filter_precision: float
+    doc_recall: float
+    mrr: float
+    semantic_query: str | None = None
+    applied_filter: dict[str, Any] | None = None
+    matched_chunks: int | None = None
+
+
+@dataclass
+class SelfQueryItemComparison:
+    """Side-by-side comparison of unfiltered vs self-query retrieval on one query."""
+
+    question: str
+    expected_sources: list[str]
+    constraint_label: str
+    unfiltered: SelfQueryModeResult
+    self_query: SelfQueryModeResult
+
+
+@dataclass
+class SelfQueryComparisonReport:
+    """Full self-query comparison report across curated multi-constraint queries."""
+
+    items: list[SelfQueryItemComparison]
+    strategy: str
+    top_k: int
+    ollama_model: str
+    reference_date: str
+    avg_filter_precision: dict[str, float]
+    avg_doc_recall: dict[str, float]
+    avg_mrr: dict[str, float]
+
+
+def _filter_precision(hits: list[RankedChunk], expected_sources: list[str]) -> float:
+    if not hits:
+        return 0.0
+    expected = set(expected_sources)
+    valid = sum(1 for match in hits if match.chunk.source in expected)
+    return valid / len(hits)
+
+
+def run_self_query_comparison(
+    *,
+    index_dir: Path | None = None,
+    queries: list[tuple[str, list[str], str]] | None = None,
+    strategy: str = "hybrid-rerank",
+    top_k: int = 3,
+    candidate_k: int = 20,
+    reference_date: date | None = None,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+) -> SelfQueryComparisonReport:
+    """Compare unfiltered hybrid-rerank vs. self-query pre-filtered retrieval."""
+    service = QueryService.from_index_dir(index_dir)
+    ref_date = reference_date or date(2026, 12, 9)
+    if queries is None:
+        if "amount" in service.metadata_schema:
+            active_queries = SELF_QUERY_EXPENSE_QUERIES
+        else:
+            active_queries = SELF_QUERY_RECIPE_QUERIES
+    else:
+        active_queries = queries
+
+    items: list[SelfQueryItemComparison] = []
+    for question, expected_sources, label in active_queries:
+        raw_unfiltered = service.retrieve(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+        )
+        unfiltered_hits = [RankedChunk(chunk, score) for chunk, score in raw_unfiltered]
+        unfiltered_res = SelfQueryModeResult(
+            mode="unfiltered",
+            hits=unfiltered_hits,
+            filter_precision=_filter_precision(unfiltered_hits, expected_sources),
+            doc_recall=_multi_doc_recall(unfiltered_hits, expected_sources),
+            mrr=_multi_doc_mrr(unfiltered_hits, expected_sources),
+        )
+
+        semantic_q, active_filter, allowed = service.resolve_filter_and_query(
+            question,
+            self_query=True,
+            reference_date=ref_date,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+        )
+        raw_sq = service.retrieve(
+            semantic_q,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            allowed_indices=allowed,
+        )
+        sq_hits = [RankedChunk(chunk, score) for chunk, score in raw_sq]
+        sq_res = SelfQueryModeResult(
+            mode="self-query",
+            hits=sq_hits,
+            filter_precision=_filter_precision(sq_hits, expected_sources),
+            doc_recall=_multi_doc_recall(sq_hits, expected_sources),
+            mrr=_multi_doc_mrr(sq_hits, expected_sources),
+            semantic_query=semantic_q,
+            applied_filter=active_filter.to_dict() if active_filter is not None else None,
+            matched_chunks=len(allowed) if allowed is not None else None,
+        )
+
+        items.append(
+            SelfQueryItemComparison(
+                question=question,
+                expected_sources=list(expected_sources),
+                constraint_label=label,
+                unfiltered=unfiltered_res,
+                self_query=sq_res,
+            )
+        )
+
+    n = len(items) or 1
+    avg_fp = {
+        "unfiltered": sum(item.unfiltered.filter_precision for item in items) / n,
+        "self-query": sum(item.self_query.filter_precision for item in items) / n,
+    }
+    avg_dr = {
+        "unfiltered": sum(item.unfiltered.doc_recall for item in items) / n,
+        "self-query": sum(item.self_query.doc_recall for item in items) / n,
+    }
+    avg_mrr = {
+        "unfiltered": sum(item.unfiltered.mrr for item in items) / n,
+        "self-query": sum(item.self_query.mrr for item in items) / n,
+    }
+    return SelfQueryComparisonReport(
+        items=items,
+        strategy=strategy,
+        top_k=top_k,
+        ollama_model=ollama_model,
+        reference_date=ref_date.isoformat(),
+        avg_filter_precision=avg_fp,
+        avg_doc_recall=avg_dr,
+        avg_mrr=avg_mrr,
+    )
+
+
+def format_self_query_comparison_report(report: SelfQueryComparisonReport) -> str:
+    """Format a SelfQueryComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Metadata-Filtered / Self-Query RAG Comparison [strategy={report.strategy}, top_k={report.top_k}, model={report.ollama_model}, ref_date={report.reference_date}]",
+        "=" * 78,
+    ]
+    for idx, item in enumerate(report.items, start=1):
+        lines.append(
+            f"\n[{idx}] {item.question}\n"
+            f"    Constraints: {item.constraint_label}\n"
+            f"    Expected   : {', '.join(item.expected_sources)}"
+        )
+        for res in (item.unfiltered, item.self_query):
+            lines.append(
+                f"  [{res.mode}] FilterPrec@{report.top_k}={res.filter_precision:.2f} | "
+                f"DocRecall@{report.top_k}={res.doc_recall:.2f} | MRR@{report.top_k}={res.mrr:.4f}"
+            )
+            if res.semantic_query:
+                lines.append(f"    SemanticQuery: {res.semantic_query}")
+            if res.applied_filter is not None:
+                lines.append(f"    Filter       : {res.applied_filter}")
+            if res.matched_chunks is not None:
+                lines.append(f"    MatchedChunks: {res.matched_chunks}")
+            for rank, match in enumerate(res.hits, start=1):
+                lines.append(
+                    f"    {rank}. score={match.score:.4f} | {match.chunk.chunk_id} | {snippet(match.chunk.text)}"
+                )
+
+    k = report.top_k
+    lines.extend(["\n" + "=" * 78, f"Summary Metrics ({len(report.items)} Queries):"])
+    for mode in ("unfiltered", "self-query"):
+        lines.append(
+            f"  {mode:<12} -> FilterPrec@{k}: {report.avg_filter_precision[mode]:.4f} | "
+            f"Doc Recall@{k}: {report.avg_doc_recall[mode]:.4f} | MRR@{k}: {report.avg_mrr[mode]:.4f}"
+        )
     return "\n".join(lines)

@@ -10,7 +10,8 @@ import pytest
 
 from memoar.config import MemoarConfig
 from memoar.core.bm25 import BM25Index, tokenize_for_bm25
-from memoar.core.chunking import Chunk, fixed_size_chunk
+from memoar.core.chunking import Chunk, extract_pdf_text, fixed_size_chunk, load_documents
+from memoar.core.generation import extract_citations
 from memoar.core.rerank import reciprocal_rank_fusion
 from memoar.core.service import MemoarService
 from memoar.core.store import save_index
@@ -116,3 +117,41 @@ def test_bm25_index_ranks_matching_chunk_first() -> None:
     bm25 = BM25Index.from_chunks(chunks)
     scores = bm25.score_all("pg_basebackup")
     assert scores[0] > scores[1]
+
+
+def test_load_documents_and_read_document_support_pdf(tmp_path: Path) -> None:
+    import pymupdf
+
+    data_dir = tmp_path / "data"
+    index_dir = tmp_path / "index"
+    data_dir.mkdir()
+    (data_dir / "note.md").write_text("# Markdown Note\nhello", encoding="utf-8")
+
+    pdf_path = data_dir / "sample_paper.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_text((72, 72), "Hypothetical Document Embeddings intro-\nduction for retrieval.")
+    p2 = doc.new_page()
+    p2.insert_text((72, 72), "Zero-shot dense retrieval experiments.")
+    doc.save(pdf_path)
+    doc.close()
+
+    extracted = extract_pdf_text(pdf_path)
+    assert "[Page 1]" in extracted
+    assert "introduction for retrieval." in extracted
+    assert "[Page 2]" in extracted
+
+    docs = load_documents(data_dir)
+    assert [name for name, _text in docs] == ["note.md", "sample_paper.pdf"]
+
+    cfg = MemoarConfig.resolve(data_dir=data_dir, index_dir=index_dir, eval_dir=tmp_path / "eval")
+    service = MemoarService(cfg)
+    listed = service.list_sources()
+    assert [s["source"] for s in listed["sources"]] == ["note.md", "sample_paper.pdf"]
+
+    pdf_doc = service.read_document("sample_paper.pdf")
+    assert "Zero-shot dense retrieval experiments." in pdf_doc["content"]
+    assert extract_citations("See [note.md] and [sample_paper.pdf].") == [
+        "note.md",
+        "sample_paper.pdf",
+    ]

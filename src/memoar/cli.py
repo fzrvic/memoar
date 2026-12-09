@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import date
 from pathlib import Path
 
 from memoar.config import MemoarConfig
@@ -11,9 +13,13 @@ from memoar.core.compare import (
     format_comparison_report,
     format_conversational_comparison_report,
     format_hybrid_comparison_report,
+    format_self_query_comparison_report,
+    format_transform_comparison_report,
     run_comparison,
     run_conversational_comparison,
     run_hybrid_comparison,
+    run_self_query_comparison,
+    run_transform_comparison,
 )
 from memoar.core.conversation import DEFAULT_MAX_TURNS, ConversationMemory
 from memoar.core.eval import (
@@ -25,6 +31,7 @@ from memoar.core.eval import (
 )
 from memoar.core.generation import extract_citations, format_query_result
 from memoar.core.ingest import format_ingest_result, run_ingest
+from memoar.core.query_transform import QUERY_TRANSFORMS
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 
 
@@ -58,6 +65,11 @@ def _print_query_turn(
         history=history,
         rewrite_query=not args.no_rewrite,
         include_history_in_prompt=not args.no_history,
+        transform=args.transform,
+        num_variations=args.num_variations,
+        self_query=args.self_query,
+        metadata_filter=args.metadata_filter,
+        reference_date=date.fromisoformat(args.reference_date) if args.reference_date else None,
     )
     print(
         format_query_result(
@@ -78,16 +90,28 @@ def _print_query_turn(
         )
 
 
-def _handle_interactive_command(command: str, memory: ConversationMemory) -> bool:
+def _handle_interactive_command(
+    command: str,
+    memory: ConversationMemory,
+    service: QueryService | None = None,
+) -> bool:
     cmd = command.lower()
     if cmd == "/help":
         print(
             "Interactive commands:\n"
             "  /history  Show retained conversation turns in the sliding window\n"
+            "  /schema   Show indexed metadata fields and value ranges\n"
             "  /clear    Clear conversation history for this session\n"
             "  /help     Show this help message\n"
             "  exit/quit Exit interactive mode"
         )
+        return True
+    if cmd == "/schema":
+        if service is None or not service.metadata_schema:
+            print("No metadata schema found in the current index.")
+        else:
+            print("Indexed Metadata Schema:")
+            print(json.dumps(service.metadata_schema, indent=2))
         return True
     if cmd == "/clear":
         memory.clear()
@@ -125,7 +149,7 @@ def _cmd_query(args: argparse.Namespace) -> None:
             continue
         if question.lower() in {"exit", "quit"}:
             break
-        if question.startswith("/") and _handle_interactive_command(question, memory):
+        if question.startswith("/") and _handle_interactive_command(question, memory, service):
             continue
         _print_query_turn(service, question, args, memory=memory)
 
@@ -152,6 +176,33 @@ def _cmd_compare_conversational(args: argparse.Namespace) -> None:
     print(format_conversational_comparison_report(report))
 
 
+def _cmd_compare_transforms(args: argparse.Namespace) -> None:
+    report = run_transform_comparison(
+        index_dir=args.index_dir,
+        strategy=args.strategy,
+        top_k=args.top_k,
+        candidate_k=args.candidate_k,
+        num_variations=args.num_variations,
+        ollama_model=args.ollama_model,
+        ollama_url=args.ollama_url,
+    )
+    print(format_transform_comparison_report(report))
+
+
+def _cmd_compare_self_query(args: argparse.Namespace) -> None:
+    ref_date = date.fromisoformat(args.reference_date) if args.reference_date else None
+    report = run_self_query_comparison(
+        index_dir=args.index_dir,
+        strategy=args.strategy,
+        top_k=args.top_k,
+        candidate_k=args.candidate_k,
+        reference_date=ref_date,
+        ollama_model=args.ollama_model,
+        ollama_url=args.ollama_url,
+    )
+    print(format_self_query_comparison_report(report))
+
+
 def _cmd_eval(args: argparse.Namespace) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
@@ -166,6 +217,7 @@ def _cmd_eval(args: argparse.Namespace) -> None:
         top_k=args.top_k,
         strategy=args.strategy,
         candidate_k=args.candidate_k,
+        transform=args.transform,
         embedding_model=args.model,
         ollama_model=args.ollama_model,
         ollama_url=args.ollama_url,
@@ -183,6 +235,7 @@ def _cmd_mcp(args: argparse.Namespace) -> None:
         data_dir=args.data_dir,
         index_dir=args.index_dir,
         strategy=args.strategy,
+        transform=args.transform,
         ollama_model=args.ollama_model,
         ollama_url=args.ollama_url,
     )
@@ -308,6 +361,36 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Disable passing conversation history into the generation prompt.",
     )
+    query_parser.add_argument(
+        "--transform",
+        choices=QUERY_TRANSFORMS,
+        default=cfg.transform,
+        help=f"Pre-retrieval query transformation mode (default: {cfg.transform}).",
+    )
+    query_parser.add_argument(
+        "--num-variations",
+        type=int,
+        default=3,
+        help="Number of query variations to generate for --transform multi-query (default: 3).",
+    )
+    query_parser.add_argument(
+        "--self-query",
+        action="store_true",
+        help="Extract structured metadata filters from natural language via local Ollama.",
+    )
+    query_parser.add_argument(
+        "--filter",
+        dest="metadata_filter",
+        type=str,
+        default=None,
+        help="Explicit metadata filter expression or JSON (e.g. 'dietary~vegan AND prep_minutes<30').",
+    )
+    query_parser.add_argument(
+        "--reference-date",
+        type=str,
+        default=None,
+        help="Reference ISO date (YYYY-MM-DD) for relative date filters in --self-query.",
+    )
     query_parser.set_defaults(handler=_cmd_query)
 
     compare_parser = subparsers.add_parser(
@@ -385,6 +468,104 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
     )
     compare_conv_parser.set_defaults(handler=_cmd_compare_conversational)
 
+    compare_tf_parser = subparsers.add_parser(
+        "compare_transforms",
+        aliases=["compare-transforms"],
+        help="Compare none vs. multi-query vs. hyde vs. decompose across Research Paper Explorer queries.",
+    )
+    compare_tf_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
+    )
+    compare_tf_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=cfg.strategy,
+        help=f"Retrieval strategy (default: {cfg.strategy}).",
+    )
+    compare_tf_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=4,
+        help="Number of top chunks to retrieve per query (default: 4).",
+    )
+    compare_tf_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    compare_tf_parser.add_argument(
+        "--num-variations",
+        type=int,
+        default=3,
+        help="Number of query variations for multi-query mode (default: 3).",
+    )
+    compare_tf_parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
+    )
+    compare_tf_parser.add_argument(
+        "--ollama-url",
+        type=str,
+        default=cfg.ollama_url,
+        help="Ollama generate endpoint URL.",
+    )
+    compare_tf_parser.set_defaults(handler=_cmd_compare_transforms)
+
+    compare_sq_parser = subparsers.add_parser(
+        "compare_self_query",
+        aliases=["compare-self-query"],
+        help="Compare unfiltered vs. self-query metadata-filtered retrieval on recipes or expenses.",
+    )
+    compare_sq_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
+    )
+    compare_sq_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=cfg.strategy,
+        help=f"Retrieval strategy (default: {cfg.strategy}).",
+    )
+    compare_sq_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Number of top chunks to retrieve per query (default: 3).",
+    )
+    compare_sq_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    compare_sq_parser.add_argument(
+        "--reference-date",
+        type=str,
+        default=None,
+        help="Reference ISO date (YYYY-MM-DD) for relative date queries (default: 2026-12-09).",
+    )
+    compare_sq_parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
+    )
+    compare_sq_parser.add_argument(
+        "--ollama-url",
+        type=str,
+        default=cfg.ollama_url,
+        help="Ollama generate endpoint URL.",
+    )
+    compare_sq_parser.set_defaults(handler=_cmd_compare_self_query)
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="Evaluate Memoar RAG on a standardized HuggingFace RAGBench slice.",
@@ -444,6 +625,12 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Candidate pool size for RRF fusion and reranking (default: 20).",
     )
     eval_parser.add_argument(
+        "--transform",
+        choices=QUERY_TRANSFORMS,
+        default=cfg.transform,
+        help=f"Pre-retrieval query transformation mode (default: {cfg.transform}).",
+    )
+    eval_parser.add_argument(
         "--model",
         type=str,
         default=cfg.embedding_model,
@@ -494,6 +681,12 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         choices=RETRIEVAL_STRATEGIES,
         default=None,
         help="Override default retrieval strategy.",
+    )
+    mcp_parser.add_argument(
+        "--transform",
+        choices=QUERY_TRANSFORMS,
+        default=None,
+        help="Override default pre-retrieval query transformation.",
     )
     mcp_parser.add_argument(
         "--ollama-model",

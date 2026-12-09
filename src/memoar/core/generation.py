@@ -6,7 +6,8 @@ import json
 import re
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from memoar.core.chunking import Chunk
 
@@ -16,7 +17,7 @@ _STRATEGY_SCORE_LABELS = {
     "hybrid": "rrf",
     "hybrid-rerank": "rerank",
 }
-_CITATION_RE = re.compile(r"\[([A-Za-z0-9._-]+\.md)\]")
+_CITATION_RE = re.compile(r"\[([A-Za-z0-9._-]+\.(?:md|pdf))\]")
 
 
 @dataclass
@@ -30,6 +31,12 @@ class QueryResult:
     ollama_error: str | None
     strategy: str = "hybrid-rerank"
     rewritten_query: str | None = None
+    transform_mode: str = "none"
+    transformed_queries: list[str] = field(default_factory=list)
+    hypothetical_doc: str | None = None
+    semantic_query: str | None = None
+    applied_filter: dict[str, Any] | None = None
+    matched_chunk_count: int | None = None
 
 
 def extract_citations(text: str) -> list[str]:
@@ -52,8 +59,13 @@ def build_grounded_prompt(
     """Construct a strict grounded prompt instructing citation from retrieved chunks."""
     context_blocks: list[str] = []
     for chunk, _score in retrieved:
+        meta_suffix = (
+            f" | Metadata: {json.dumps(chunk.metadata, ensure_ascii=False)}"
+            if chunk.metadata
+            else ""
+        )
         context_blocks.append(
-            f"Source: [{chunk.source}] (chars {chunk.start_char}-{chunk.end_char})\n"
+            f"Source: [{chunk.source}] (chars {chunk.start_char}-{chunk.end_char}){meta_suffix}\n"
             f"{chunk.text.strip()}"
         )
     context_text = "\n\n---\n\n".join(context_blocks)
@@ -86,6 +98,7 @@ def call_ollama(
     url: str,
     timeout: int = 120,
     *,
+    temperature: float = 0.0,
     json_mode: bool = False,
 ) -> tuple[str | None, str | None]:
     """Send a prompt to a local Ollama server; return (answer, error_message)."""
@@ -93,7 +106,7 @@ def call_ollama(
         "model": model,
         "prompt": prompt,
         "stream": False,
-        "options": {"temperature": 0.0},
+        "options": {"temperature": temperature},
     }
     if json_mode:
         payload["format"] = "json"
@@ -134,6 +147,22 @@ def format_query_result(
     lines: list[str] = [f"\nQuestion: {result.question}"]
     if result.rewritten_query:
         lines.append(f"Rewritten Query: {result.rewritten_query}")
+    if result.semantic_query and result.semantic_query != result.question.strip():
+        lines.append(f"Semantic Query: {result.semantic_query}")
+    if result.applied_filter is not None:
+        lines.append(f"Applied Filter: {json.dumps(result.applied_filter, ensure_ascii=False)}")
+    if result.matched_chunk_count is not None:
+        lines.append(f"Matched Chunks: {result.matched_chunk_count}")
+    if result.transform_mode != "none":
+        lines.append(f"Query Transform: {result.transform_mode}")
+        if result.hypothetical_doc:
+            preview = " ".join(result.hypothetical_doc.split())
+            if len(preview) > 180:
+                preview = preview[:177] + "..."
+            lines.append(f"  HyDE Passage: {preview}")
+        elif result.transformed_queries:
+            for idx, tq in enumerate(result.transformed_queries, start=1):
+                lines.append(f"  [{idx}] {tq}")
     lines.extend(
         [
             "=" * 72,
@@ -146,6 +175,8 @@ def format_query_result(
             f"\n[{rank}] {chunk.source} "
             f"(chars {chunk.start_char}-{chunk.end_char}) | {score_label}={score:.4f}"
         )
+        if chunk.metadata:
+            lines.append(f"Metadata: {json.dumps(chunk.metadata, ensure_ascii=False)}")
         lines.append("-" * 72)
         lines.append(chunk.text.strip())
 

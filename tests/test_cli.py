@@ -15,11 +15,25 @@ def test_cli_parser_supports_all_existing_and_mcp_subcommands() -> None:
     assert args_ingest.chunk_size == 300
 
     args_query = parser.parse_args(
-        ["query", "How do I reload nginx?", "--strategy", "hybrid-rerank", "--llm", "none"]
+        [
+            "query",
+            "How do I reload nginx?",
+            "--strategy",
+            "hybrid-rerank",
+            "--llm",
+            "none",
+            "--max-turns",
+            "4",
+            "--no-rewrite",
+            "--no-history",
+        ]
     )
     assert args_query.command == "query"
     assert args_query.strategy == "hybrid-rerank"
     assert args_query.llm == "none"
+    assert args_query.max_turns == 4
+    assert args_query.no_rewrite is True
+    assert args_query.no_history is True
 
     args_cmp = parser.parse_args(["compare-tfidf"])
     assert args_cmp.command == "compare-tfidf"
@@ -27,6 +41,10 @@ def test_cli_parser_supports_all_existing_and_mcp_subcommands() -> None:
     args_hybrid = parser.parse_args(["compare_hybrid", "--candidate-k", "15"])
     assert args_hybrid.command == "compare_hybrid"
     assert args_hybrid.candidate_k == 15
+
+    args_conv = parser.parse_args(["compare-conversational", "--top-k", "3"])
+    assert args_conv.command == "compare-conversational"
+    assert args_conv.top_k == 3
 
     args_eval = parser.parse_args(["eval", "--retrieval-only", "--num-questions", "5"])
     assert args_eval.command == "eval"

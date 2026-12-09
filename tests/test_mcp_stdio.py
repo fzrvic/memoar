@@ -73,6 +73,7 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 assert {
                     "memoar_search",
                     "memoar_ask",
+                    "memoar_session",
                     "memoar_ingest",
                     "memoar_list_sources",
                     "memoar_read_document",
@@ -121,5 +122,25 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
 
                 doc_read = await session.read_resource("memoar://docs/webhook-runbook.md")
                 assert "ERR_WEBHOOK_5042" in doc_read.contents[0].text
+
+                sess_list = await session.call_tool("memoar_session", {"action": "list"})
+                assert not sess_list.is_error
+                sess_list_payload = json.loads(sess_list.content[0].text)
+                assert sess_list_payload["total_sessions"] == 0
+
+                sess_hist = await session.call_tool(
+                    "memoar_session", {"action": "history", "session_id": "study-1"}
+                )
+                assert not sess_hist.is_error
+                sess_hist_payload = json.loads(sess_hist.content[0].text)
+                assert sess_hist_payload["turn_count"] == 0
+
+                sess_clear = await session.call_tool("memoar_session", {"action": "clear"})
+                assert not sess_clear.is_error
+                sess_clear_payload = json.loads(sess_clear.content[0].text)
+                assert sess_clear_payload["cleared_count"] == 0
+
+                sess_bad = await session.call_tool("memoar_session", {"action": "unknown"})
+                assert sess_bad.is_error
 
     asyncio.run(_run())

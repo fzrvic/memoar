@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -14,10 +16,14 @@ from memoar.config import (
 )
 from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import Chunk
+from memoar.core.conversation import rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama
 from memoar.core.rerank import CrossEncoderReranker, reciprocal_rank_fusion
 from memoar.core.store import load_index
+
+if TYPE_CHECKING:
+    from memoar.core.conversation import ConversationTurn
 
 RETRIEVAL_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
 
@@ -138,12 +144,39 @@ class QueryService:
         llm: str = "auto",
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
+        history: Sequence[ConversationTurn] | str | None = None,
+        rewrite_query: bool = True,
+        include_history_in_prompt: bool = True,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via Ollama."""
+        if history is None:
+            history_text = ""
+        elif isinstance(history, str):
+            history_text = history.strip()
+        else:
+            history_text = "\n\n".join(turn.format_pair() for turn in history).strip()
+
+        search_query = question
+        rewritten_query: str | None = None
+        if history_text and rewrite_query and llm in ("auto", "ollama"):
+            candidate = rewrite_standalone_query(
+                question,
+                history_text,
+                ollama_model=ollama_model,
+                ollama_url=ollama_url,
+            )
+            search_query = candidate
+            if candidate and candidate != question.strip():
+                rewritten_query = candidate
+
         retrieved = self.retrieve(
-            question, top_k=top_k, strategy=strategy, candidate_k=candidate_k
+            search_query, top_k=top_k, strategy=strategy, candidate_k=candidate_k
         )
-        prompt = build_grounded_prompt(question, retrieved)
+        prompt = build_grounded_prompt(
+            question,
+            retrieved,
+            history=history_text if (history_text and include_history_in_prompt) else None,
+        )
 
         llm_answer: str | None = None
         ollama_error: str | None = None
@@ -160,4 +193,5 @@ class QueryService:
             llm_answer=llm_answer,
             ollama_error=ollama_error,
             strategy=strategy,
+            rewritten_query=rewritten_query,
         )

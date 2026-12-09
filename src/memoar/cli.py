@@ -9,10 +9,13 @@ from pathlib import Path
 from memoar.config import MemoarConfig
 from memoar.core.compare import (
     format_comparison_report,
+    format_conversational_comparison_report,
     format_hybrid_comparison_report,
     run_comparison,
+    run_conversational_comparison,
     run_hybrid_comparison,
 )
+from memoar.core.conversation import DEFAULT_MAX_TURNS, ConversationMemory
 from memoar.core.eval import (
     DEFAULT_NUM_QUESTIONS,
     DEFAULT_SPLIT,
@@ -20,7 +23,7 @@ from memoar.core.eval import (
     format_eval_report,
     run_eval,
 )
-from memoar.core.generation import format_query_result
+from memoar.core.generation import extract_citations, format_query_result
 from memoar.core.ingest import format_ingest_result, run_ingest
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 
@@ -36,7 +39,14 @@ def _cmd_ingest(args: argparse.Namespace) -> None:
     print(format_ingest_result(result))
 
 
-def _print_query_turn(service: QueryService, question: str, args: argparse.Namespace) -> None:
+def _print_query_turn(
+    service: QueryService,
+    question: str,
+    args: argparse.Namespace,
+    *,
+    memory: ConversationMemory | None = None,
+) -> None:
+    history = memory.turns if memory is not None else None
     result = service.ask(
         question,
         top_k=args.top_k,
@@ -45,6 +55,9 @@ def _print_query_turn(service: QueryService, question: str, args: argparse.Names
         llm=args.llm,
         ollama_model=args.ollama_model,
         ollama_url=args.ollama_url,
+        history=history,
+        rewrite_query=not args.no_rewrite,
+        include_history_in_prompt=not args.no_history,
     )
     print(
         format_query_result(
@@ -56,6 +69,42 @@ def _print_query_turn(service: QueryService, question: str, args: argparse.Names
     )
     if result.ollama_error:
         print(f"\n{result.ollama_error}", file=sys.stderr)
+    if memory is not None and result.llm_answer is not None:
+        memory.append(
+            question,
+            result.llm_answer,
+            rewritten_query=result.rewritten_query,
+            citations=extract_citations(result.llm_answer),
+        )
+
+
+def _handle_interactive_command(command: str, memory: ConversationMemory) -> bool:
+    cmd = command.lower()
+    if cmd == "/help":
+        print(
+            "Interactive commands:\n"
+            "  /history  Show retained conversation turns in the sliding window\n"
+            "  /clear    Clear conversation history for this session\n"
+            "  /help     Show this help message\n"
+            "  exit/quit Exit interactive mode"
+        )
+        return True
+    if cmd == "/clear":
+        memory.clear()
+        print("Conversation history cleared.")
+        return True
+    if cmd == "/history":
+        if not memory.turns:
+            print("Conversation history is empty.")
+        else:
+            print(f"Retained turns ({len(memory)} / max {memory.max_turns}):")
+            for idx, turn in enumerate(memory.turns, start=1):
+                print(f"\n[Turn {idx}] User: {turn.question}")
+                if turn.rewritten_query:
+                    print(f"         Rewritten: {turn.rewritten_query}")
+                print(f"         Tutor: {turn.answer}")
+        return True
+    return False
 
 
 def _cmd_query(args: argparse.Namespace) -> None:
@@ -64,7 +113,8 @@ def _cmd_query(args: argparse.Namespace) -> None:
         _print_query_turn(service, args.question, args)
         return
 
-    print("Interactive Memoar RAG Q&A (type 'exit' or 'quit' to stop).")
+    memory = ConversationMemory(max_turns=args.max_turns)
+    print("Interactive Memoar RAG Q&A (type '/help' for commands, 'exit' or 'quit' to stop).")
     while True:
         try:
             question = input("\nAsk> ").strip()
@@ -75,7 +125,9 @@ def _cmd_query(args: argparse.Namespace) -> None:
             continue
         if question.lower() in {"exit", "quit"}:
             break
-        _print_query_turn(service, question, args)
+        if question.startswith("/") and _handle_interactive_command(question, memory):
+            continue
+        _print_query_turn(service, question, args, memory=memory)
 
 
 def _cmd_compare(args: argparse.Namespace) -> None:
@@ -86,6 +138,18 @@ def _cmd_compare(args: argparse.Namespace) -> None:
 def _cmd_compare_hybrid(args: argparse.Namespace) -> None:
     report = run_hybrid_comparison(index_dir=args.index_dir, candidate_k=args.candidate_k)
     print(format_hybrid_comparison_report(report))
+
+
+def _cmd_compare_conversational(args: argparse.Namespace) -> None:
+    report = run_conversational_comparison(
+        index_dir=args.index_dir,
+        strategy=args.strategy,
+        top_k=args.top_k,
+        candidate_k=args.candidate_k,
+        ollama_model=args.ollama_model,
+        ollama_url=args.ollama_url,
+    )
+    print(format_conversational_comparison_report(report))
 
 
 def _cmd_eval(args: argparse.Namespace) -> None:
@@ -228,6 +292,22 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Print the constructed grounded prompt.",
     )
+    query_parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=DEFAULT_MAX_TURNS,
+        help=f"Sliding-window turn limit in interactive mode (default: {DEFAULT_MAX_TURNS}).",
+    )
+    query_parser.add_argument(
+        "--no-rewrite",
+        action="store_true",
+        help="Disable standalone query rewriting for follow-up questions.",
+    )
+    query_parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="Disable passing conversation history into the generation prompt.",
+    )
     query_parser.set_defaults(handler=_cmd_query)
 
     compare_parser = subparsers.add_parser(
@@ -261,6 +341,49 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Candidate pool size for RRF fusion and reranking (default: 20).",
     )
     compare_hybrid_parser.set_defaults(handler=_cmd_compare_hybrid)
+
+    compare_conv_parser = subparsers.add_parser(
+        "compare_conversational",
+        aliases=["compare-conversational"],
+        help="Compare stateless vs. conversational query-rewritten retrieval on a 4-turn study dialogue.",
+    )
+    compare_conv_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=cfg.index_dir,
+        help="Directory containing chunks.json and embeddings.npy.",
+    )
+    compare_conv_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=cfg.strategy,
+        help=f"Retrieval strategy (default: {cfg.strategy}).",
+    )
+    compare_conv_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Number of top chunks to retrieve per turn (default: 3).",
+    )
+    compare_conv_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    compare_conv_parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
+    )
+    compare_conv_parser.add_argument(
+        "--ollama-url",
+        type=str,
+        default=cfg.ollama_url,
+        help="Ollama generate endpoint URL.",
+    )
+    compare_conv_parser.set_defaults(handler=_cmd_compare_conversational)
 
     eval_parser = subparsers.add_parser(
         "eval",

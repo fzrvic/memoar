@@ -11,6 +11,7 @@ from typing import Any
 
 from memoar.config import MemoarConfig
 from memoar.core.bm25 import BM25Index
+from memoar.core.conversation import SessionStore
 from memoar.core.embeddings import LocalEmbedder
 from memoar.core.generation import extract_citations
 from memoar.core.ingest import run_ingest
@@ -31,6 +32,7 @@ class MemoarService:
         self._bm25: BM25Index | None = None
         self._embedder: LocalEmbedder | None = None
         self._reranker: CrossEncoderReranker | None = None
+        self._sessions = SessionStore()
 
     def _get_embedder(self, model_name: str | None = None) -> LocalEmbedder:
         target_model = model_name or self.config.embedding_model
@@ -138,6 +140,8 @@ class MemoarService:
         candidate_k: int = 12,
         model: str | None = None,
         llm: str = "ollama",
+        session_id: str | None = None,
+        rewrite_query: bool = True,
     ) -> dict[str, Any]:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
@@ -148,6 +152,9 @@ class MemoarService:
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
         active_model = model or self.config.ollama_model
+        memory = self._sessions.get_or_create(session_id) if session_id is not None else None
+        history = memory.turns if memory is not None else None
+
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
         result = qs.ask(
             question,
@@ -157,14 +164,27 @@ class MemoarService:
             llm=llm,
             ollama_model=active_model,
             ollama_url=self.config.ollama_url,
+            history=history,
+            rewrite_query=rewrite_query,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         citations = extract_citations(result.llm_answer) if result.llm_answer else []
+        if memory is not None and result.llm_answer is not None:
+            memory.append(
+                question,
+                result.llm_answer,
+                rewritten_query=result.rewritten_query,
+                citations=citations,
+            )
+
         return {
             "question": question,
+            "rewritten_query": result.rewritten_query,
+            "session_id": session_id.strip() if session_id is not None else None,
+            "turn_count": len(memory) if memory is not None else 0,
             "strategy": active_strategy,
             "model": active_model,
             "answer": result.llm_answer,
@@ -183,6 +203,31 @@ class MemoarService:
                 }
                 for rank, (chunk, score) in enumerate(result.retrieved, start=1)
             ],
+        }
+
+    def list_sessions(self) -> dict[str, Any]:
+        """List active in-memory conversation sessions and their retained turn counts."""
+        sessions = self._sessions.list_sessions()
+        return {
+            "total_sessions": len(sessions),
+            "sessions": sessions,
+        }
+
+    def get_session_history(self, session_id: str) -> dict[str, Any]:
+        """Return recorded conversation turns for session_id."""
+        turns = self._sessions.get_history(session_id)
+        return {
+            "session_id": session_id.strip(),
+            "turn_count": len(turns),
+            "turns": [turn.to_dict() for turn in turns],
+        }
+
+    def clear_session(self, session_id: str | None = None) -> dict[str, Any]:
+        """Clear a single session by ID, or all sessions when session_id is omitted."""
+        cleared = self._sessions.clear(session_id)
+        return {
+            "session_id": session_id.strip() if session_id is not None else None,
+            "cleared_count": cleared,
         }
 
     def ingest(

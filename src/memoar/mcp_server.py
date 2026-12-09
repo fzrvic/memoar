@@ -76,7 +76,8 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         name="memoar_ask",
         description=(
             "Retrieve relevant context from the local knowledge base and generate a grounded "
-            "answer with inline citations via local Ollama."
+            "answer with inline citations via local Ollama. Optionally pass session_id for "
+            "multi-turn conversational memory and standalone query rewriting."
         ),
     )
     def memoar_ask(
@@ -84,6 +85,8 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         strategy: str = "hybrid-rerank",
         top_k: int = 5,
         model: str | None = None,
+        session_id: str | None = None,
+        rewrite_query: bool = True,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ask(
@@ -92,8 +95,38 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 top_k=top_k,
                 model=model,
                 llm="ollama",
+                session_id=session_id,
+                rewrite_query=rewrite_query,
             )
         )
+
+    @server.tool(
+        name="memoar_session",
+        description=(
+            "Manage in-memory multi-turn conversation sessions: action='list' lists active "
+            "sessions, action='history' returns turns for session_id, and action='clear' "
+            "clears session_id (or all sessions if omitted)."
+        ),
+    )
+    def memoar_session(
+        action: str,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        def _dispatch() -> dict[str, Any]:
+            normalized = action.strip().lower()
+            if normalized == "list":
+                return service.list_sessions()
+            if normalized == "history":
+                if not session_id or not session_id.strip():
+                    raise ValueError("session_id is required when action='history'.")
+                return service.get_session_history(session_id)
+            if normalized == "clear":
+                return service.clear_session(session_id)
+            raise ValueError(
+                f"Unknown session action '{action}'. Choose from 'list', 'history', or 'clear'."
+            )
+
+        return _run_stdout_safe(_dispatch)
 
     @server.tool(
         name="memoar_ingest",

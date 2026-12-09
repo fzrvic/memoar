@@ -29,6 +29,7 @@ class QueryResult:
     llm_answer: str | None
     ollama_error: str | None
     strategy: str = "hybrid-rerank"
+    rewritten_query: str | None = None
 
 
 def extract_citations(text: str) -> list[str]:
@@ -42,7 +43,12 @@ def extract_citations(text: str) -> list[str]:
     return citations
 
 
-def build_grounded_prompt(question: str, retrieved: list[tuple[Chunk, float]]) -> str:
+def build_grounded_prompt(
+    question: str,
+    retrieved: list[tuple[Chunk, float]],
+    *,
+    history: str | None = None,
+) -> str:
     """Construct a strict grounded prompt instructing citation from retrieved chunks."""
     context_blocks: list[str] = []
     for chunk, _score in retrieved:
@@ -51,17 +57,24 @@ def build_grounded_prompt(question: str, retrieved: list[tuple[Chunk, float]]) -
             f"{chunk.text.strip()}"
         )
     context_text = "\n\n---\n\n".join(context_blocks)
+    history_section = (
+        f"Recent Conversation:\n{history.strip()}\n\n"
+        if history and history.strip()
+        else ""
+    )
 
     return (
-        "You are a concise engineering runbook assistant.\n"
+        "You are a concise engineering runbook and study tutor assistant.\n"
         "Rules:\n"
-        "1. Answer the question using ONLY the context excerpts below. Note that consecutive excerpts "
+        "1. Answer the question using ONLY the Context Excerpts below. Note that consecutive excerpts "
         "from the same source may overlap at character boundaries—read them together carefully.\n"
         "2. Cite every factual claim inline with the exact bracketed source filename shown in "
         "'Source: [...]', for example [nginx-runbook.md].\n"
-        "3. If the excerpts do not contain enough information to answer, reply with exact text: "
+        "3. You may use Recent Conversation only to understand follow-up context, never as a factual source.\n"
+        "4. If the excerpts do not contain enough information to answer, reply with exact text: "
         '"I don\'t have enough information in the indexed notes to answer that."\n\n'
         f"Context Excerpts:\n{context_text}\n\n"
+        f"{history_section}"
         f"Question: {question}\n"
         "Answer:"
     )
@@ -118,11 +131,15 @@ def format_query_result(
 ) -> str:
     """Format retrieved chunks, optional LLM answer, and grounded prompt for display."""
     score_label = _STRATEGY_SCORE_LABELS.get(result.strategy, "score")
-    lines: list[str] = [
-        f"\nQuestion: {result.question}",
-        "=" * 72,
-        f"Top-{len(result.retrieved)} Retrieved Chunks [strategy={result.strategy}]:",
-    ]
+    lines: list[str] = [f"\nQuestion: {result.question}"]
+    if result.rewritten_query:
+        lines.append(f"Rewritten Query: {result.rewritten_query}")
+    lines.extend(
+        [
+            "=" * 72,
+            f"Top-{len(result.retrieved)} Retrieved Chunks [strategy={result.strategy}]:",
+        ]
+    )
 
     for rank, (chunk, score) in enumerate(result.retrieved, start=1):
         lines.append(

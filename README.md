@@ -6,7 +6,7 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 
 | Roadmap Concept | File | What It Does |
 | --- | --- | --- |
-| Portable Config & Paths | [`src/memoar/config.py`](src/memoar/config.py) | Resolves `MEMOAR_*` / `OLLAMA_*` env vars, repo checkout, or `~/.local/share/memoar` |
+| Portable JSON Config & Paths | [`src/memoar/config.py`](src/memoar/config.py) | Loads `memoar.json` (`--config` / `MEMOAR_CONFIG` / repo / `~/.config/memoar/config.json`) |
 | Document Loading & Chunking | [`src/memoar/core/chunking.py`](src/memoar/core/chunking.py) | Reads `*.md` and `*.pdf` (PyMuPDF) files and slices fixed-size overlapping character windows |
 | Dense Embeddings & Cosine | [`src/memoar/core/embeddings.py`](src/memoar/core/embeddings.py) | Encodes chunks/queries with `sentence-transformers/all-MiniLM-L6-v2` and computes NumPy cosine similarity |
 | Sparse BM25 Keyword Search | [`src/memoar/core/bm25.py`](src/memoar/core/bm25.py) | Okapi BM25 scorer preserving exact error codes (`ERR_UPSTREAM_5024`) and CLI flags (`--rollback-on-5xx`) |
@@ -43,6 +43,13 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 
 ```bash
 uv sync
+cp memoar.example.json memoar.json   # or: uv run memoar config init
+```
+
+Inspect the resolved configuration at any time with:
+
+```bash
+uv run memoar config show
 ```
 
 ## Usage
@@ -66,14 +73,16 @@ uv run memoar query "How do I bounce nginx without dropping traffic?" --strategy
 
 **Research Paper Explorer (arXiv PDFs + Query Transformations):**
 
+Use a dedicated config file (e.g. `memoar.papers.json` with `"data_dir": "./papers"` and `"index_dir": "./index_papers"`):
+
 ```bash
 uv run python scripts/download_papers.py
-uv run memoar ingest --data-dir papers --index-dir index_papers
-uv run memoar query "how to fix bad search queries before looking up documents" --index-dir index_papers --transform hyde
-uv run memoar query "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens" --index-dir index_papers --transform decompose --top-k 4
+uv run memoar --config memoar.papers.json ingest
+uv run memoar --config memoar.papers.json query "how to fix bad search queries before looking up documents" --transform hyde
+uv run memoar --config memoar.papers.json query "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens" --transform decompose --top-k 4
 ```
 
-Start an interactive multi-turn Q&A loop (supports `/history`, `/clear`, `/help`, `--max-turns`, `--no-rewrite`, `--no-history`):
+Start an interactive multi-turn Q&A loop (supports `/history`, `/clear`, `/help`):
 
 ```bash
 uv run memoar query
@@ -93,9 +102,9 @@ uv run memoar query "When is a postmortem due?"
 uv run memoar compare_tfidf
 uv run memoar compare_hybrid
 uv run memoar compare_conversational
-uv run memoar compare_transforms --index-dir index_papers
-uv run memoar compare_self_query --index-dir index_expenses
-uv run memoar compare_hierarchical --index-dir index_handbook
+uv run memoar compare_transforms
+uv run memoar compare_self_query
+uv run memoar compare_hierarchical
 ```
 
 *(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, `compare-self-query`, and `compare-hierarchical` are also supported.)*
@@ -139,9 +148,9 @@ uv run pytest
 
 ## Hands-On Experiments
 
-1. **See broken boundaries in action:** Re-ingest with smaller chunks and zero overlap, then re-run `compare_tfidf`:
+1. **See broken boundaries in action:** Set `"chunk_size": 150, "overlap": 0` in `memoar.json`, re-ingest, then re-run `compare_tfidf`:
    ```bash
-   uv run memoar ingest --chunk-size 150 --overlap 0
+   uv run memoar ingest
    uv run memoar compare_tfidf
    ```
 2. **See retrieval-only grounding:** Ask something absent from the notes (e.g., `"How do I configure Kubernetes HPA?"`) and inspect the prompt to verify the grounding rule forces `"I don't have enough information..."`.

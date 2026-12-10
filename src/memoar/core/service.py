@@ -33,7 +33,11 @@ class MemoarService:
         self._bm25: BM25Index | None = None
         self._embedder: LocalEmbedder | None = None
         self._reranker: CrossEncoderReranker | None = None
-        self._sessions = SessionStore()
+        self._sessions = SessionStore(
+            max_sessions=self.config.conversation.max_sessions,
+            max_turns=self.config.conversation.max_turns,
+            max_chars=self.config.conversation.max_chars,
+        )
 
     def _get_embedder(self, model_name: str | None = None) -> LocalEmbedder:
         target_model = model_name or self.config.embedding_model
@@ -92,11 +96,11 @@ class MemoarService:
         query: str,
         *,
         strategy: str | None = None,
-        top_k: int = 5,
-        candidate_k: int = 12,
+        top_k: int | None = None,
+        candidate_k: int | None = None,
         transform: str | None = None,
-        num_variations: int = 3,
-        self_query: bool = False,
+        num_variations: int | None = None,
+        self_query: bool | None = None,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
         expand_parents: bool | None = None,
@@ -104,23 +108,40 @@ class MemoarService:
         """Retrieve ranked chunks from the local knowledge base without calling an LLM."""
         if not query.strip():
             raise ValueError("Query must not be empty.")
-        if top_k <= 0:
-            raise ValueError(f"top_k must be > 0, got {top_k}")
+        active_top_k = top_k if top_k is not None else self.config.retrieval.top_k
+        if active_top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {active_top_k}")
 
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
         active_transform = transform or self.config.transform
+        active_candidate_k = (
+            candidate_k if candidate_k is not None else self.config.retrieval.candidate_k
+        )
+        active_num_variations = (
+            num_variations
+            if num_variations is not None
+            else self.config.retrieval.num_variations
+        )
+        active_self_query = (
+            self_query if self_query is not None else self.config.retrieval.self_query
+        )
+        active_expand_parents = (
+            expand_parents
+            if expand_parents is not None
+            else self.config.retrieval.expand_parents
+        )
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
         semantic_query, active_filter, allowed_indices = qs.resolve_filter_and_query(
             query,
-            self_query=self_query,
+            self_query=active_self_query,
             metadata_filter=metadata_filter,
             reference_date=ref_date,
             ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
         )
-        parent_expanded = qs._should_expand_parents(expand_parents)
+        parent_expanded = qs._should_expand_parents(active_expand_parents)
         if allowed_indices is not None and not allowed_indices:
             hits = []
             transform_mode = "none"
@@ -130,14 +151,16 @@ class MemoarService:
             hits, tr = qs.retrieve_transformed(
                 semantic_query,
                 transform=active_transform,
-                top_k=top_k,
+                top_k=active_top_k,
                 strategy=active_strategy,
-                candidate_k=candidate_k,
-                num_variations=num_variations,
+                candidate_k=active_candidate_k,
+                rrf_k=self.config.retrieval.rrf_k,
+                num_variations=active_num_variations,
+                max_subquestions=self.config.retrieval.max_subquestions,
                 ollama_model=self.config.ollama_model,
                 ollama_url=self.config.ollama_url,
                 allowed_indices=allowed_indices,
-                expand_parents=expand_parents,
+                expand_parents=active_expand_parents,
             )
             transform_mode = tr.mode_applied
             transformed_queries = list(tr.queries)
@@ -145,11 +168,12 @@ class MemoarService:
         else:
             hits = qs.retrieve(
                 semantic_query,
-                top_k=top_k,
+                top_k=active_top_k,
                 strategy=active_strategy,
-                candidate_k=candidate_k,
+                candidate_k=active_candidate_k,
+                rrf_k=self.config.retrieval.rrf_k,
                 allowed_indices=allowed_indices,
-                expand_parents=expand_parents,
+                expand_parents=active_expand_parents,
             )
             transform_mode = "none"
             transformed_queries = []
@@ -161,7 +185,7 @@ class MemoarService:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "query": query,
-            "semantic_query": semantic_query if (self_query or active_filter is not None) else None,
+            "semantic_query": semantic_query if (active_self_query or active_filter is not None) else None,
             "applied_filter": active_filter.to_dict() if active_filter is not None else None,
             "matched_chunk_count": len(allowed_indices) if allowed_indices is not None else None,
             "strategy": active_strategy,
@@ -192,15 +216,15 @@ class MemoarService:
         question: str,
         *,
         strategy: str | None = None,
-        top_k: int = 5,
-        candidate_k: int = 12,
+        top_k: int | None = None,
+        candidate_k: int | None = None,
         model: str | None = None,
         llm: str = "ollama",
         session_id: str | None = None,
-        rewrite_query: bool = True,
+        rewrite_query: bool | None = None,
         transform: str | None = None,
-        num_variations: int = 3,
-        self_query: bool = False,
+        num_variations: int | None = None,
+        self_query: bool | None = None,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
         expand_parents: bool | None = None,
@@ -208,13 +232,35 @@ class MemoarService:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
             raise ValueError("Question must not be empty.")
-        if top_k <= 0:
-            raise ValueError(f"top_k must be > 0, got {top_k}")
+        active_top_k = top_k if top_k is not None else self.config.retrieval.top_k
+        if active_top_k <= 0:
+            raise ValueError(f"top_k must be > 0, got {active_top_k}")
 
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
         active_transform = transform or self.config.transform
         active_model = model or self.config.ollama_model
+        active_candidate_k = (
+            candidate_k if candidate_k is not None else self.config.retrieval.candidate_k
+        )
+        active_rewrite_query = (
+            rewrite_query
+            if rewrite_query is not None
+            else self.config.conversation.rewrite_query
+        )
+        active_num_variations = (
+            num_variations
+            if num_variations is not None
+            else self.config.retrieval.num_variations
+        )
+        active_self_query = (
+            self_query if self_query is not None else self.config.retrieval.self_query
+        )
+        active_expand_parents = (
+            expand_parents
+            if expand_parents is not None
+            else self.config.retrieval.expand_parents
+        )
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         memory = self._sessions.get_or_create(session_id) if session_id is not None else None
         history = memory.turns if memory is not None else None
@@ -222,20 +268,21 @@ class MemoarService:
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
         result = qs.ask(
             question,
-            top_k=top_k,
+            top_k=active_top_k,
             strategy=active_strategy,
-            candidate_k=candidate_k,
+            candidate_k=active_candidate_k,
             llm=llm,
             ollama_model=active_model,
             ollama_url=self.config.ollama_url,
             history=history,
-            rewrite_query=rewrite_query,
+            rewrite_query=active_rewrite_query,
+            include_history_in_prompt=self.config.conversation.include_history_in_prompt,
             transform=active_transform,
-            num_variations=num_variations,
-            self_query=self_query,
+            num_variations=active_num_variations,
+            self_query=active_self_query,
             metadata_filter=metadata_filter,
             reference_date=ref_date,
-            expand_parents=expand_parents,
+            expand_parents=active_expand_parents,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
@@ -312,37 +359,38 @@ class MemoarService:
     def ingest(
         self,
         *,
-        chunk_size: int = 400,
-        overlap: int = 80,
+        chunk_size: int | None = None,
+        overlap: int | None = None,
         data_dir: str | Path | None = None,
-        hierarchical: bool = False,
-        parent_size: int = 1600,
-        parent_overlap: int = 160,
-        child_size: int = 280,
-        child_overlap: int = 50,
-        contextualize: str = "structural",
+        hierarchical: bool | None = None,
+        parent_size: int | None = None,
+        parent_overlap: int | None = None,
+        child_size: int | None = None,
+        child_overlap: int | None = None,
+        contextualize: str | None = None,
     ) -> dict[str, Any]:
-        """Re-index Markdown files into index_dir and refresh in-memory caches."""
+        """Re-index Markdown and PDF files into index_dir and refresh in-memory caches."""
         t0 = time.perf_counter()
         target_data_dir = (
             Path(data_dir).expanduser().resolve()
             if data_dir is not None
             else self.config.data_dir
         )
+        ing = self.config.ingest
         embedder = self._get_embedder(self.config.embedding_model)
         result = run_ingest(
             data_dir=target_data_dir,
             index_dir=self.config.index_dir,
-            chunk_size=chunk_size,
-            overlap=overlap,
+            chunk_size=chunk_size if chunk_size is not None else ing.chunk_size,
+            overlap=overlap if overlap is not None else ing.overlap,
             model=self.config.embedding_model,
             embedder=embedder,
-            hierarchical=hierarchical,
-            parent_size=parent_size,
-            parent_overlap=parent_overlap,
-            child_size=child_size,
-            child_overlap=child_overlap,
-            contextualize=contextualize,
+            hierarchical=hierarchical if hierarchical is not None else ing.hierarchical,
+            parent_size=parent_size if parent_size is not None else ing.parent_size,
+            parent_overlap=parent_overlap if parent_overlap is not None else ing.parent_overlap,
+            child_size=child_size if child_size is not None else ing.child_size,
+            child_overlap=child_overlap if child_overlap is not None else ing.child_overlap,
+            contextualize=contextualize if contextualize is not None else ing.contextualize,
             ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
         )
@@ -442,6 +490,7 @@ class MemoarService:
             metadata_schema = index.metadata_schema
 
         return {
+            "config_path": str(self.config.config_path) if self.config.config_path is not None else None,
             "indexed": mtime is not None,
             "index_mode": index_mode,
             "num_parents": num_parents,

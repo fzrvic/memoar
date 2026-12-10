@@ -184,3 +184,47 @@ def test_memoar_service_ingest_refreshes_cache_and_model_caching(monkeypatch, tm
     assert service.list_sessions()["total_sessions"] == 0
     assert service.get_session_history("  s1  ") == {"session_id": "s1", "turn_count": 0, "turns": []}
     assert service.clear_session("s1") == {"session_id": "s1", "cleared_count": 0}
+
+
+def test_memoar_service_uses_json_config_defaults(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    data_dir = tmp_path / "notes"
+    data_dir.mkdir()
+    (data_dir / "guide.md").write_text("# Guide\nAlpha beta gamma.", encoding="utf-8")
+
+    cfg_path = tmp_path / "memoar.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "paths": {"data_dir": "./notes", "index_dir": "./idx", "eval_dir": "./ev"},
+                "models": {"embedding": "embed-json"},
+                "ingest": {"chunk_size": 120, "overlap": 10},
+                "retrieval": {"strategy": "bm25", "top_k": 2},
+                "conversation": {"max_turns": 2, "max_sessions": 4},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeEmbedder:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    monkeypatch.setattr("memoar.core.service.LocalEmbedder", _FakeEmbedder)
+    service = MemoarService(MemoarConfig.resolve(config_path=cfg_path))
+    assert service._sessions.max_turns == 2
+    assert service._sessions.max_sessions == 4
+
+    ing = service.ingest()
+    assert ing["chunk_size"] == 120
+    assert ing["overlap"] == 10
+    assert ing["model"] == "embed-json"
+
+    res = service.search("Alpha")
+    assert res["strategy"] == "bm25"
+    assert res["top_k"] == 1
+    assert service.index_status()["config_path"] == str(cfg_path.resolve())

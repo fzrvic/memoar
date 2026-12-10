@@ -16,7 +16,7 @@ from memoar.core.chunking import Chunk
 from memoar.core.store import save_index
 
 
-def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path]:
+def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
     data_dir = tmp_path / "data"
     index_dir = tmp_path / "index"
     data_dir.mkdir()
@@ -47,18 +47,35 @@ def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path]:
         embeddings=np.ones((1, 384), dtype=np.float32),
         metadata_schema={"category": {"type": "string", "values": ["runbook"]}},
     )
-    return data_dir, index_dir
+
+    config_path = tmp_path / "memoar.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "paths": {
+                    "data_dir": "./data",
+                    "index_dir": "./index",
+                    "eval_dir": "./eval",
+                },
+                "retrieval": {
+                    "strategy": "bm25",
+                    "transform": "none",
+                    "top_k": 3,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return data_dir, index_dir, config_path
 
 
 def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
-    data_dir, index_dir = _seed_fixture_workspace(tmp_path)
+    _data_dir, _index_dir, config_path = _seed_fixture_workspace(tmp_path)
 
     async def _run() -> None:
         env = {
             **os.environ,
-            "MEMOAR_DATA_DIR": str(data_dir),
-            "MEMOAR_INDEX_DIR": str(index_dir),
-            "MEMOAR_EVAL_DIR": str(tmp_path / "eval"),
+            "MEMOAR_CONFIG": str(config_path),
         }
         server_params = StdioServerParameters(
             command=sys.executable,
@@ -71,7 +88,7 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 await session.initialize()
 
                 tools_resp = await session.list_tools()
-                tool_names = {tool.name for tool in tools_resp.tools}
+                tools_by_name = {tool.name: tool for tool in tools_resp.tools}
                 assert {
                     "memoar_search",
                     "memoar_ask",
@@ -79,11 +96,26 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                     "memoar_ingest",
                     "memoar_list_sources",
                     "memoar_read_document",
-                }.issubset(tool_names)
+                }.issubset(tools_by_name.keys())
+
+                # Verify strategy & transform remain available on search/ask while static tuning params are removed
+                search_props = set(tools_by_name["memoar_search"].input_schema["properties"].keys())
+                assert {"query", "strategy", "transform", "top_k"}.issubset(search_props)
+                assert "candidate_k" not in search_props
+                assert "num_variations" not in search_props
+
+                ask_props = set(tools_by_name["memoar_ask"].input_schema["properties"].keys())
+                assert {"question", "strategy", "transform", "session_id"}.issubset(ask_props)
+                assert "model" not in ask_props
+                assert "rewrite_query" not in ask_props
+
+                ingest_props = set(tools_by_name["memoar_ingest"].input_schema.get("properties", {}).keys())
+                assert ingest_props == set()
 
                 resources_resp = await session.list_resources()
                 resource_uris = {str(res.uri) for res in resources_resp.resources}
                 assert "memoar://index/status" in resource_uris
+                assert "memoar://config" in resource_uris
 
                 templates_resp = await session.list_resource_templates()
                 template_uris = {tpl.uri_template for tpl in templates_resp.resource_templates}
@@ -96,14 +128,10 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 assert sources_payload["total_chunks"] == 1
                 assert sources_payload["sources"][0]["source"] == "webhook-runbook.md"
 
+                # Omitting strategy/transform uses JSON config defaults (bm25, none, top_k=3)
                 search_res = await session.call_tool(
                     "memoar_search",
-                    {
-                        "query": "ERR_WEBHOOK_5042",
-                        "strategy": "bm25",
-                        "top_k": 3,
-                        "transform": "none",
-                    },
+                    {"query": "ERR_WEBHOOK_5042"},
                 )
                 assert not search_res.is_error
                 search_payload = json.loads(search_res.content[0].text)
@@ -125,11 +153,16 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
 
                 status_read = await session.read_resource("memoar://index/status")
                 status_payload = json.loads(status_read.contents[0].text)
+                assert status_payload["config_path"] == str(config_path.resolve())
                 assert status_payload["indexed"] is True
                 assert status_payload["index_mode"] == "flat"
                 assert status_payload["num_parents"] == 0
                 assert status_payload["num_chunks"] == 1
                 assert "category" in status_payload["metadata_schema"]
+
+                cfg_read = await session.read_resource("memoar://config")
+                cfg_payload = json.loads(cfg_read.contents[0].text)
+                assert cfg_payload["retrieval"]["strategy"] == "bm25"
 
                 filtered_hit = await session.call_tool(
                     "memoar_search",

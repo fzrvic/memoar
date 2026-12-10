@@ -4,7 +4,7 @@ Memoar exposes its local hybrid RAG engine (`naive`, `bm25`, `hybrid`, `hybrid-r
 
 ---
 
-## 1. Installation Options
+## 1. Installation & Configuration
 
 ### Option A: Run directly from this repository (`uv`)
 No global install needed — ideal during active development:
@@ -17,6 +17,23 @@ Makes `memoar` and `memoar-mcp` available anywhere on your `PATH`:
 ```bash
 uv tool install /Users/vinasa/Documents/development/stairrag
 ```
+
+### Create your local JSON config (`memoar.json`)
+Copy [`memoar.example.json`](../memoar.example.json) (or run `memoar config init`) to create an untracked `memoar.json`:
+```bash
+cp memoar.example.json memoar.json
+# or
+uv run memoar config init
+```
+
+Resolution precedence:
+1. Explicit CLI `--config <path>` (or `MemoarConfig.resolve(config_path=...)`)
+2. `MEMOAR_CONFIG` environment variable pointing to a JSON file
+3. `<repo_root>/memoar.json` (when running inside an editable checkout)
+4. `$XDG_CONFIG_HOME/memoar/config.json` (default `~/.config/memoar/config.json`)
+5. Built-in defaults
+
+Relative paths in `paths` (`data_dir`, `index_dir`, `eval_dir`) are resolved relative to the directory containing the loaded JSON file.
 
 ---
 
@@ -38,11 +55,7 @@ Add `"memoar"` under `"mcpServers"`:
         "memoar-mcp"
       ],
       "env": {
-        "MEMOAR_DATA_DIR": "/Users/vinasa/Documents/development/stairrag/data",
-        "MEMOAR_INDEX_DIR": "/Users/vinasa/Documents/development/stairrag/index",
-        "MEMOAR_STRATEGY": "hybrid-rerank",
-        "OLLAMA_MODEL": "phi4-mini",
-        "OLLAMA_URL": "http://localhost:11434/api/generate",
+        "MEMOAR_CONFIG": "/Users/vinasa/Documents/development/stairrag/memoar.json",
         "HF_HUB_OFFLINE": "1"
       }
     }
@@ -58,10 +71,7 @@ Add `"memoar"` under `"mcpServers"`:
     "memoar": {
       "command": "memoar-mcp",
       "env": {
-        "MEMOAR_DATA_DIR": "/Users/vinasa/Documents/development/stairrag/data",
-        "MEMOAR_INDEX_DIR": "/Users/vinasa/Documents/development/stairrag/index",
-        "MEMOAR_STRATEGY": "hybrid-rerank",
-        "OLLAMA_MODEL": "phi4-mini",
+        "MEMOAR_CONFIG": "/Users/vinasa/Documents/development/stairrag/memoar.json",
         "HF_HUB_OFFLINE": "1"
       }
     }
@@ -83,8 +93,7 @@ Add `"memoar"` under `"mcpServers"`:
         "memoar-mcp"
       ],
       "env": {
-        "MEMOAR_DATA_DIR": "/Users/vinasa/Documents/development/stairrag/data",
-        "MEMOAR_INDEX_DIR": "/Users/vinasa/Documents/development/stairrag/index",
+        "MEMOAR_CONFIG": "/Users/vinasa/Documents/development/stairrag/memoar.json",
         "HF_HUB_OFFLINE": "1"
       }
     }
@@ -96,34 +105,29 @@ Add `"memoar"` under `"mcpServers"`:
 
 ## 3. Environment Variable Reference
 
-Resolution precedence: **explicit function/CLI arg → environment variable → editable repo root → `~/.local/share/memoar/*`**.
-
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `MEMOAR_DATA_DIR` | `./data` (repo) or `~/.local/share/memoar/data` | Directory containing source `*.md` files |
-| `MEMOAR_INDEX_DIR` | `./index` (repo) or `~/.local/share/memoar/index` | Directory storing `chunks.json` and `embeddings.npy` |
-| `MEMOAR_EVAL_DIR` | `./eval` (repo) or `~/.local/share/memoar/eval` | Directory for cached RAGBench datasets and results |
-| `MEMOAR_STRATEGY` | `hybrid-rerank` | Default retrieval strategy (`naive`, `bm25`, `hybrid`, `hybrid-rerank`) |
-| `MEMOAR_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local SentenceTransformer embedding model |
-| `MEMOAR_RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Local CrossEncoder reranking model |
-| `OLLAMA_MODEL` | `phi4-mini` | Local Ollama model used by `memoar_ask` / `memoar query` |
-| `OLLAMA_URL` | `http://localhost:11434/api/generate` | Ollama HTTP generate endpoint (base URLs are normalized automatically) |
+| `MEMOAR_CONFIG` | *(auto-discovered)* | Path to a Memoar JSON config file (`memoar.json`) |
 | `HF_HUB_OFFLINE` | *(unset)* | Set to `"1"` to skip HuggingFace Hub network checks when models are cached locally |
 
 ---
 
 ## 4. Exposed MCP Tools & Resources
 
+Static settings (paths, models, chunking, `candidate_k`, `num_variations`, `expand_parents`, conversation limits) are read from `memoar.json`. Tools only expose per-call parameters plus `strategy` and `transform` for experimentation:
+
 ### Tools
-- **`memoar_search(query, strategy="hybrid-rerank", top_k=5, candidate_k=12)`**: Returns top-k ranked chunks with scores and character offsets (no LLM call).
-- **`memoar_ask(question, strategy="hybrid-rerank", top_k=5, model=None)`**: Retrieves chunks and generates a grounded answer with inline `[source.md]` citations via local Ollama.
-- **`memoar_ingest(chunk_size=400, overlap=80, data_dir=None)`**: Re-indexes Markdown files and refreshes the server's in-memory index and BM25 caches.
-- **`memoar_list_sources()`**: Lists all indexed Markdown sources and chunk counts.
-- **`memoar_read_document(source)`**: Reads a Markdown file inside `MEMOAR_DATA_DIR` (strictly guarded against path traversal and symlink escapes).
+- **`memoar_search(query, strategy=None, transform=None, top_k=None, self_query=None, metadata_filter=None, reference_date=None)`**: Returns top-k ranked chunks with scores and character offsets (no LLM call).
+- **`memoar_ask(question, session_id=None, strategy=None, transform=None, top_k=None, self_query=None, metadata_filter=None, reference_date=None)`**: Retrieves chunks and generates a grounded answer with inline `[source.md]` citations via local Ollama.
+- **`memoar_session(action, session_id=None)`**: Lists, inspects (`history`), or clears in-memory multi-turn conversation sessions.
+- **`memoar_ingest()`**: Re-indexes Markdown and PDF files from configured `paths.data_dir` into `paths.index_dir` using `ingest.*` settings and refreshes in-memory caches.
+- **`memoar_list_sources()`**: Lists all indexed Markdown/PDF sources and chunk counts.
+- **`memoar_read_document(source)`**: Reads a Markdown or PDF document inside `paths.data_dir` (strictly guarded against path traversal and symlink escapes).
 
 ### Resources
-- **`memoar://index/status`**: JSON summary of active `MemoarConfig`, index readiness, file/chunk counts, and `chunks.json` last-modified timestamp.
-- **`memoar://docs/{source}`**: Raw Markdown content of a document inside `MEMOAR_DATA_DIR`.
+- **`memoar://index/status`**: JSON summary of active `config_path`, index readiness, file/chunk counts, and `chunks.json` last-modified timestamp.
+- **`memoar://config`**: Full resolved JSON configuration currently active for the server.
+- **`memoar://docs/{source}`**: Raw text content of a document inside `paths.data_dir`.
 
 ---
 

@@ -54,34 +54,29 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         name="memoar_search",
         description=(
             "Search the local Memoar Markdown/PDF knowledge base and return top-k ranked chunks. "
-            "Optionally pass transform ('none', 'multi-query', 'hyde', 'decompose', 'auto'), "
-            "self_query=True for LLM metadata filter extraction, or metadata_filter."
+            "Optionally override strategy ('naive', 'bm25', 'hybrid', 'hybrid-rerank') or "
+            "transform ('none', 'multi-query', 'hyde', 'decompose', 'auto') for experimentation, "
+            "or pass self_query=True / metadata_filter for structured filtering."
         ),
     )
     def memoar_search(
         query: str,
-        strategy: str = "hybrid-rerank",
-        top_k: int = 5,
-        candidate_k: int = 12,
-        transform: str = "none",
-        num_variations: int = 3,
-        self_query: bool = False,
+        strategy: str | None = None,
+        transform: str | None = None,
+        top_k: int | None = None,
+        self_query: bool | None = None,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
-        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.search(
                 query,
                 strategy=strategy,
-                top_k=top_k,
-                candidate_k=candidate_k,
                 transform=transform,
-                num_variations=num_variations,
+                top_k=top_k,
                 self_query=self_query,
                 metadata_filter=metadata_filter,
                 reference_date=reference_date,
-                expand_parents=expand_parents,
             )
         )
 
@@ -90,39 +85,31 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         description=(
             "Retrieve relevant context from the local knowledge base and generate a grounded "
             "answer with inline citations via local Ollama. Optionally pass session_id for "
-            "multi-turn conversational memory, transform for pre-retrieval query transformation, "
+            "multi-turn conversational memory, strategy/transform overrides for experimentation, "
             "and self_query / metadata_filter for structured metadata filtering."
         ),
     )
     def memoar_ask(
         question: str,
-        strategy: str = "hybrid-rerank",
-        top_k: int = 5,
-        model: str | None = None,
         session_id: str | None = None,
-        rewrite_query: bool = True,
-        transform: str = "none",
-        num_variations: int = 3,
-        self_query: bool = False,
+        strategy: str | None = None,
+        transform: str | None = None,
+        top_k: int | None = None,
+        self_query: bool | None = None,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
-        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ask(
                 question,
                 strategy=strategy,
+                transform=transform,
                 top_k=top_k,
-                model=model,
                 llm="ollama",
                 session_id=session_id,
-                rewrite_query=rewrite_query,
-                transform=transform,
-                num_variations=num_variations,
                 self_query=self_query,
                 metadata_filter=metadata_filter,
                 reference_date=reference_date,
-                expand_parents=expand_parents,
             )
         )
 
@@ -157,26 +144,12 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
     @server.tool(
         name="memoar_ingest",
         description=(
-            "Re-index Markdown (*.md) and PDF (*.pdf) files from data_dir into index_dir and "
-            "refresh in-memory retrieval caches."
+            "Re-index Markdown (*.md) and PDF (*.pdf) files from the configured data_dir into "
+            "index_dir using the active JSON configuration and refresh in-memory caches."
         ),
     )
-    def memoar_ingest(
-        chunk_size: int = 400,
-        overlap: int = 80,
-        data_dir: str | None = None,
-        hierarchical: bool = False,
-        contextualize: str = "structural",
-    ) -> dict[str, Any]:
-        return _run_stdout_safe(
-            lambda: service.ingest(
-                chunk_size=chunk_size,
-                overlap=overlap,
-                data_dir=data_dir,
-                hierarchical=hierarchical,
-                contextualize=contextualize,
-            )
-        )
+    def memoar_ingest() -> dict[str, Any]:
+        return _run_stdout_safe(service.ingest)
 
     @server.tool(
         name="memoar_list_sources",
@@ -201,6 +174,15 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
     def index_status_resource() -> str:
         status = _run_stdout_safe(service.index_status)
         return json.dumps(status, indent=2)
+
+    @server.resource(
+        "memoar://config",
+        name="memoar_config",
+        description="Resolved Memoar JSON configuration currently active for this server.",
+        mime_type="application/json",
+    )
+    def config_resource() -> str:
+        return json.dumps(service.config.to_dict(), indent=2)
 
     @server.resource(
         "memoar://docs/{source}",

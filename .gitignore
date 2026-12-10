@@ -13,3 +13,6 @@ papers/*.pdf
 eval/
 .env
 .DS_Store
+memoar.json
+memoar.*.json
+!memoar.example.json

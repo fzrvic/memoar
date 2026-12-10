@@ -8,7 +8,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from memoar.config import MemoarConfig
+from memoar.config import MemoarConfig, default_config_dict
 from memoar.core.compare import (
     format_comparison_report,
     format_conversational_comparison_report,
@@ -23,36 +23,45 @@ from memoar.core.compare import (
     run_self_query_comparison,
     run_transform_comparison,
 )
-from memoar.core.conversation import DEFAULT_MAX_TURNS, ConversationMemory
-from memoar.core.eval import (
-    DEFAULT_NUM_QUESTIONS,
-    DEFAULT_SPLIT,
-    DEFAULT_SUBSET,
-    format_eval_report,
-    run_eval,
-)
+from memoar.core.conversation import ConversationMemory
+from memoar.core.eval import format_eval_report, run_eval
 from memoar.core.generation import extract_citations, format_query_result
-from memoar.core.hierarchical import CONTEXTUALIZE_MODES
 from memoar.core.ingest import format_ingest_result, run_ingest
 from memoar.core.query_transform import QUERY_TRANSFORMS
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 
 
-def _cmd_ingest(args: argparse.Namespace) -> None:
+def _cmd_config_show(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    print(json.dumps(cfg.to_dict(), indent=2))
+
+
+def _cmd_config_init(args: argparse.Namespace, _cfg: MemoarConfig | None) -> None:
+    output: Path = args.output
+    if output.exists() and not args.force:
+        raise FileExistsError(
+            f"Config file already exists: {output} (pass --force to overwrite)."
+        )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(default_config_dict(), indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote default Memoar config to {output}")
+
+
+def _cmd_ingest(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    ing = cfg.ingest
     result = run_ingest(
-        data_dir=args.data_dir,
-        index_dir=args.index_dir,
-        chunk_size=args.chunk_size,
-        overlap=args.overlap,
-        model=args.model,
-        hierarchical=args.hierarchical,
-        parent_size=args.parent_size,
-        parent_overlap=args.parent_overlap,
-        child_size=args.child_size,
-        child_overlap=args.child_overlap,
-        contextualize=args.contextualize,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        data_dir=cfg.data_dir,
+        index_dir=cfg.index_dir,
+        chunk_size=ing.chunk_size,
+        overlap=ing.overlap,
+        model=cfg.embedding_model,
+        hierarchical=ing.hierarchical,
+        parent_size=ing.parent_size,
+        parent_overlap=ing.parent_overlap,
+        child_size=ing.child_size,
+        child_overlap=ing.child_overlap,
+        contextualize=ing.contextualize,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
     )
     print(format_ingest_result(result))
 
@@ -61,33 +70,43 @@ def _print_query_turn(
     service: QueryService,
     question: str,
     args: argparse.Namespace,
+    cfg: MemoarConfig,
     *,
     memory: ConversationMemory | None = None,
 ) -> None:
     history = memory.turns if memory is not None else None
+    strategy = args.strategy or cfg.strategy
+    transform = args.transform or cfg.transform
+    top_k = args.top_k if args.top_k is not None else cfg.retrieval.top_k
+    self_query = args.self_query if args.self_query is not None else cfg.retrieval.self_query
+    expand_parents = (
+        args.expand_parents
+        if args.expand_parents is not None
+        else cfg.retrieval.expand_parents
+    )
     result = service.ask(
         question,
-        top_k=args.top_k,
-        strategy=args.strategy,
-        candidate_k=args.candidate_k,
+        top_k=top_k,
+        strategy=strategy,
+        candidate_k=cfg.retrieval.candidate_k,
         llm=args.llm,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
         history=history,
-        rewrite_query=not args.no_rewrite,
-        include_history_in_prompt=not args.no_history,
-        transform=args.transform,
-        num_variations=args.num_variations,
-        self_query=args.self_query,
+        rewrite_query=cfg.conversation.rewrite_query,
+        include_history_in_prompt=cfg.conversation.include_history_in_prompt,
+        transform=transform,
+        num_variations=cfg.retrieval.num_variations,
+        self_query=self_query,
         metadata_filter=args.metadata_filter,
         reference_date=date.fromisoformat(args.reference_date) if args.reference_date else None,
-        expand_parents=args.expand_parents,
+        expand_parents=expand_parents,
     )
     print(
         format_query_result(
             result,
             llm=args.llm,
-            ollama_model=args.ollama_model,
+            ollama_model=cfg.ollama_model,
             show_prompt=args.show_prompt,
         )
     )
@@ -143,13 +162,19 @@ def _handle_interactive_command(
     return False
 
 
-def _cmd_query(args: argparse.Namespace) -> None:
-    service = QueryService.from_index_dir(args.index_dir)
+def _cmd_query(args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    service = QueryService.from_index_dir(
+        cfg.index_dir,
+        reranker_model=cfg.reranker_model,
+    )
     if args.question:
-        _print_query_turn(service, args.question, args)
+        _print_query_turn(service, args.question, args, cfg)
         return
 
-    memory = ConversationMemory(max_turns=args.max_turns)
+    memory = ConversationMemory(
+        max_turns=cfg.conversation.max_turns,
+        max_chars=cfg.conversation.max_chars,
+    )
     print("Interactive Memoar RAG Q&A (type '/help' for commands, 'exit' or 'quit' to stop).")
     while True:
         try:
@@ -163,86 +188,90 @@ def _cmd_query(args: argparse.Namespace) -> None:
             break
         if question.startswith("/") and _handle_interactive_command(question, memory, service):
             continue
-        _print_query_turn(service, question, args, memory=memory)
+        _print_query_turn(service, question, args, cfg, memory=memory)
 
 
-def _cmd_compare(args: argparse.Namespace) -> None:
-    report = run_comparison(index_dir=args.index_dir)
+def _cmd_compare(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    report = run_comparison(index_dir=cfg.index_dir)
     print(format_comparison_report(report))
 
 
-def _cmd_compare_hybrid(args: argparse.Namespace) -> None:
-    report = run_hybrid_comparison(index_dir=args.index_dir, candidate_k=args.candidate_k)
+def _cmd_compare_hybrid(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    report = run_hybrid_comparison(
+        index_dir=cfg.index_dir,
+        candidate_k=cfg.retrieval.candidate_k,
+    )
     print(format_hybrid_comparison_report(report))
 
 
-def _cmd_compare_conversational(args: argparse.Namespace) -> None:
+def _cmd_compare_conversational(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     report = run_conversational_comparison(
-        index_dir=args.index_dir,
-        strategy=args.strategy,
-        top_k=args.top_k,
-        candidate_k=args.candidate_k,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        index_dir=cfg.index_dir,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
     )
     print(format_conversational_comparison_report(report))
 
 
-def _cmd_compare_transforms(args: argparse.Namespace) -> None:
+def _cmd_compare_transforms(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     report = run_transform_comparison(
-        index_dir=args.index_dir,
-        strategy=args.strategy,
-        top_k=args.top_k,
-        candidate_k=args.candidate_k,
-        num_variations=args.num_variations,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        index_dir=cfg.index_dir,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
+        num_variations=cfg.retrieval.num_variations,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
     )
     print(format_transform_comparison_report(report))
 
 
-def _cmd_compare_self_query(args: argparse.Namespace) -> None:
+def _cmd_compare_self_query(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     ref_date = date.fromisoformat(args.reference_date) if args.reference_date else None
     report = run_self_query_comparison(
-        index_dir=args.index_dir,
-        strategy=args.strategy,
-        top_k=args.top_k,
-        candidate_k=args.candidate_k,
+        index_dir=cfg.index_dir,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
         reference_date=ref_date,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
     )
     print(format_self_query_comparison_report(report))
 
 
-def _cmd_compare_hierarchical(args: argparse.Namespace) -> None:
+def _cmd_compare_hierarchical(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     report = run_hierarchical_comparison(
-        index_dir=args.index_dir,
-        strategy=args.strategy,
-        top_k=args.top_k,
-        candidate_k=args.candidate_k,
+        index_dir=cfg.index_dir,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
     )
     print(format_hierarchical_comparison_report(report))
 
 
-def _cmd_eval(args: argparse.Namespace) -> None:
+def _cmd_eval(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
 
     summary = run_eval(
-        eval_dir=args.eval_dir,
-        subset=args.subset,
-        split=args.split,
-        num_questions=args.num_questions,
-        chunk_size=args.chunk_size,
-        overlap=args.overlap,
-        top_k=args.top_k,
-        strategy=args.strategy,
-        candidate_k=args.candidate_k,
-        transform=args.transform,
-        embedding_model=args.model,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
+        eval_dir=cfg.eval_dir,
+        dataset=cfg.eval.dataset,
+        subset=cfg.eval.subset,
+        split=cfg.eval.split,
+        num_questions=cfg.eval.num_questions,
+        chunk_size=cfg.ingest.chunk_size,
+        overlap=cfg.ingest.overlap,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        strategy=args.strategy or cfg.strategy,
+        candidate_k=cfg.retrieval.candidate_k,
+        transform=args.transform or cfg.transform,
+        embedding_model=cfg.embedding_model,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
         retrieval_only=args.retrieval_only,
         refresh=args.refresh,
         on_progress=_progress,
@@ -250,112 +279,53 @@ def _cmd_eval(args: argparse.Namespace) -> None:
     print(format_eval_report(summary))
 
 
-def _cmd_mcp(args: argparse.Namespace) -> None:
+def _cmd_mcp(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
     from memoar.mcp_server import main as run_mcp_main
 
-    cfg = MemoarConfig.resolve(
-        data_dir=args.data_dir,
-        index_dir=args.index_dir,
-        strategy=args.strategy,
-        transform=args.transform,
-        ollama_model=args.ollama_model,
-        ollama_url=args.ollama_url,
-    )
     run_mcp_main(config=cfg)
 
 
-def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     """Build the top-level memoar CLI argument parser."""
-    cfg = config or MemoarConfig.resolve()
-
     parser = argparse.ArgumentParser(
         prog="memoar",
         description="Local RAG CLI and MCP server for ingesting, querying, and comparing retrieval.",
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to a Memoar JSON config file (defaults to MEMOAR_CONFIG / memoar.json / ~/.config/memoar/config.json).",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    config_parser = subparsers.add_parser(
+        "config",
+        help="Inspect or initialize the Memoar JSON configuration file.",
+    )
+    config_sub = config_parser.add_subparsers(dest="config_command", required=True)
+    config_show = config_sub.add_parser("show", help="Print the resolved configuration as JSON.")
+    config_show.set_defaults(handler=_cmd_config_show, needs_config=True)
+
+    config_init = config_sub.add_parser("init", help="Write a starter memoar.json file.")
+    config_init.add_argument(
+        "--output",
+        type=Path,
+        default=Path("memoar.json"),
+        help="Destination path for the generated JSON config (default: memoar.json).",
+    )
+    config_init.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the destination file if it already exists.",
+    )
+    config_init.set_defaults(handler=_cmd_config_init, needs_config=False)
 
     ingest_parser = subparsers.add_parser(
         "ingest",
-        help="Load Markdown files, chunk them, and build the local vector index.",
+        help="Load documents from configured data_dir, chunk them, and build the local vector index.",
     )
-    ingest_parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=cfg.data_dir,
-        help="Directory containing source *.md files.",
-    )
-    ingest_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Output directory for chunks.json and embeddings.npy.",
-    )
-    ingest_parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=400,
-        help="Maximum characters per chunk (default: 400).",
-    )
-    ingest_parser.add_argument(
-        "--overlap",
-        type=int,
-        default=80,
-        help="Character overlap between consecutive chunks (default: 80).",
-    )
-    ingest_parser.add_argument(
-        "--model",
-        type=str,
-        default=cfg.embedding_model,
-        help=f"SentenceTransformer model name (default: {cfg.embedding_model}).",
-    )
-    ingest_parser.add_argument(
-        "--hierarchical",
-        action="store_true",
-        help="Enable heading-aware parent-child chunking with contextualized child chunks.",
-    )
-    ingest_parser.add_argument(
-        "--parent-size",
-        type=int,
-        default=1600,
-        help="Maximum characters per parent section in hierarchical mode (default: 1600).",
-    )
-    ingest_parser.add_argument(
-        "--parent-overlap",
-        type=int,
-        default=160,
-        help="Character overlap when splitting oversized parent sections (default: 160).",
-    )
-    ingest_parser.add_argument(
-        "--child-size",
-        type=int,
-        default=280,
-        help="Maximum characters per child chunk in hierarchical mode (default: 280).",
-    )
-    ingest_parser.add_argument(
-        "--child-overlap",
-        type=int,
-        default=50,
-        help="Character overlap between child chunks in hierarchical mode (default: 50).",
-    )
-    ingest_parser.add_argument(
-        "--contextualize",
-        choices=CONTEXTUALIZE_MODES,
-        default="structural",
-        help="Context prefix mode for hierarchical child chunks (default: structural).",
-    )
-    ingest_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name for --contextualize llm (default: {cfg.ollama_model}).",
-    )
-    ingest_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    ingest_parser.set_defaults(handler=_cmd_ingest)
+    ingest_parser.set_defaults(handler=_cmd_ingest, needs_config=True)
 
     query_parser = subparsers.add_parser(
         "query",
@@ -368,28 +338,22 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Question to ask. Omit to start an interactive prompt.",
     )
     query_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    query_parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top chunks to retrieve (default: 3).",
+        default=None,
+        help="Number of top chunks to retrieve (defaults to config retrieval.top_k).",
     )
     query_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy (default: {cfg.strategy}).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     query_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+        "--transform",
+        choices=QUERY_TRANSFORMS,
+        default=None,
+        help="Pre-retrieval query transformation override (defaults to config retrieval.transform).",
     )
     query_parser.add_argument(
         "--llm",
@@ -398,53 +362,14 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Generation mode: auto (use Ollama if running), ollama, or none (default: auto).",
     )
     query_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
-    )
-    query_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    query_parser.add_argument(
         "--show-prompt",
         action="store_true",
         help="Print the constructed grounded prompt.",
     )
     query_parser.add_argument(
-        "--max-turns",
-        type=int,
-        default=DEFAULT_MAX_TURNS,
-        help=f"Sliding-window turn limit in interactive mode (default: {DEFAULT_MAX_TURNS}).",
-    )
-    query_parser.add_argument(
-        "--no-rewrite",
-        action="store_true",
-        help="Disable standalone query rewriting for follow-up questions.",
-    )
-    query_parser.add_argument(
-        "--no-history",
-        action="store_true",
-        help="Disable passing conversation history into the generation prompt.",
-    )
-    query_parser.add_argument(
-        "--transform",
-        choices=QUERY_TRANSFORMS,
-        default=cfg.transform,
-        help=f"Pre-retrieval query transformation mode (default: {cfg.transform}).",
-    )
-    query_parser.add_argument(
-        "--num-variations",
-        type=int,
-        default=3,
-        help="Number of query variations to generate for --transform multi-query (default: 3).",
-    )
-    query_parser.add_argument(
         "--self-query",
         action="store_true",
+        default=None,
         help="Extract structured metadata filters from natural language via local Ollama.",
     )
     query_parser.add_argument(
@@ -473,39 +398,21 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         action="store_false",
         help="Return raw child chunks instead of expanding to parent sections.",
     )
-    query_parser.set_defaults(handler=_cmd_query)
+    query_parser.set_defaults(handler=_cmd_query, needs_config=True)
 
     compare_parser = subparsers.add_parser(
         "compare_tfidf",
         aliases=["compare-tfidf"],
         help="Compare TF-IDF vs. dense embeddings on curated queries and check boundaries.",
     )
-    compare_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    compare_parser.set_defaults(handler=_cmd_compare)
+    compare_parser.set_defaults(handler=_cmd_compare, needs_config=True)
 
     compare_hybrid_parser = subparsers.add_parser(
         "compare_hybrid",
         aliases=["compare-hybrid"],
         help="Compare naive, bm25, hybrid (RRF), and hybrid-rerank on API & CLI queries.",
     )
-    compare_hybrid_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    compare_hybrid_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
-    )
-    compare_hybrid_parser.set_defaults(handler=_cmd_compare_hybrid)
+    compare_hybrid_parser.set_defaults(handler=_cmd_compare_hybrid, needs_config=True)
 
     compare_conv_parser = subparsers.add_parser(
         "compare_conversational",
@@ -513,42 +420,18 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Compare stateless vs. conversational query-rewritten retrieval on a 4-turn study dialogue.",
     )
     compare_conv_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    compare_conv_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy (default: {cfg.strategy}).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     compare_conv_parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top chunks to retrieve per turn (default: 3).",
+        default=None,
+        help="Number of top chunks to retrieve per turn (defaults to config retrieval.top_k).",
     )
-    compare_conv_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
-    )
-    compare_conv_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
-    )
-    compare_conv_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    compare_conv_parser.set_defaults(handler=_cmd_compare_conversational)
+    compare_conv_parser.set_defaults(handler=_cmd_compare_conversational, needs_config=True)
 
     compare_tf_parser = subparsers.add_parser(
         "compare_transforms",
@@ -556,48 +439,18 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Compare none vs. multi-query vs. hyde vs. decompose across Research Paper Explorer queries.",
     )
     compare_tf_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    compare_tf_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy (default: {cfg.strategy}).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     compare_tf_parser.add_argument(
         "--top-k",
         type=int,
-        default=4,
-        help="Number of top chunks to retrieve per query (default: 4).",
+        default=None,
+        help="Number of top chunks to retrieve per query (defaults to config retrieval.top_k).",
     )
-    compare_tf_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
-    )
-    compare_tf_parser.add_argument(
-        "--num-variations",
-        type=int,
-        default=3,
-        help="Number of query variations for multi-query mode (default: 3).",
-    )
-    compare_tf_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
-    )
-    compare_tf_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    compare_tf_parser.set_defaults(handler=_cmd_compare_transforms)
+    compare_tf_parser.set_defaults(handler=_cmd_compare_transforms, needs_config=True)
 
     compare_sq_parser = subparsers.add_parser(
         "compare_self_query",
@@ -605,28 +458,16 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Compare unfiltered vs. self-query metadata-filtered retrieval on recipes or expenses.",
     )
     compare_sq_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing chunks.json and embeddings.npy.",
-    )
-    compare_sq_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy (default: {cfg.strategy}).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     compare_sq_parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top chunks to retrieve per query (default: 3).",
-    )
-    compare_sq_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+        default=None,
+        help="Number of top chunks to retrieve per query (defaults to config retrieval.top_k).",
     )
     compare_sq_parser.add_argument(
         "--reference-date",
@@ -634,19 +475,7 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         default=None,
         help="Reference ISO date (YYYY-MM-DD) for relative date queries (default: 2026-12-09).",
     )
-    compare_sq_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
-    )
-    compare_sq_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    compare_sq_parser.set_defaults(handler=_cmd_compare_self_query)
+    compare_sq_parser.set_defaults(handler=_cmd_compare_self_query, needs_config=True)
 
     compare_hier_parser = subparsers.add_parser(
         "compare_hierarchical",
@@ -654,100 +483,40 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Compare child-only vs. small-to-big parent-expanded retrieval on a hierarchical index.",
     )
     compare_hier_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=cfg.index_dir,
-        help="Directory containing hierarchical chunks.json and embeddings.npy.",
-    )
-    compare_hier_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy (default: {cfg.strategy}).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     compare_hier_parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top chunks/sections to retrieve per query (default: 3).",
+        default=None,
+        help="Number of top chunks/sections to retrieve per query (defaults to config retrieval.top_k).",
     )
-    compare_hier_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
-    )
-    compare_hier_parser.set_defaults(handler=_cmd_compare_hierarchical)
+    compare_hier_parser.set_defaults(handler=_cmd_compare_hierarchical, needs_config=True)
 
     eval_parser = subparsers.add_parser(
         "eval",
         help="Evaluate Memoar RAG on a standardized HuggingFace RAGBench slice.",
     )
     eval_parser.add_argument(
-        "--eval-dir",
-        type=Path,
-        default=cfg.eval_dir,
-        help="Directory for cached benchmark corpus, index, and results.",
-    )
-    eval_parser.add_argument(
-        "--subset",
-        type=str,
-        default=DEFAULT_SUBSET,
-        help=f"RAGBench subset config name (default: {DEFAULT_SUBSET}).",
-    )
-    eval_parser.add_argument(
-        "--split",
-        type=str,
-        default=DEFAULT_SPLIT,
-        help=f"Dataset split (default: {DEFAULT_SPLIT}).",
-    )
-    eval_parser.add_argument(
-        "--num-questions",
-        type=int,
-        default=DEFAULT_NUM_QUESTIONS,
-        help=f"Number of questions to pull and evaluate (default: {DEFAULT_NUM_QUESTIONS}).",
-    )
-    eval_parser.add_argument(
-        "--chunk-size",
-        type=int,
-        default=400,
-        help="Maximum characters per chunk (default: 400).",
-    )
-    eval_parser.add_argument(
-        "--overlap",
-        type=int,
-        default=80,
-        help="Character overlap between consecutive chunks (default: 80).",
-    )
-    eval_parser.add_argument(
         "--top-k",
         type=int,
-        default=3,
-        help="Number of top chunks to retrieve (default: 3).",
+        default=None,
+        help="Number of top chunks to retrieve (defaults to config retrieval.top_k).",
     )
     eval_parser.add_argument(
         "--strategy",
         choices=RETRIEVAL_STRATEGIES,
-        default=cfg.strategy,
-        help=f"Retrieval strategy to evaluate (default: {cfg.strategy}).",
-    )
-    eval_parser.add_argument(
-        "--candidate-k",
-        type=int,
-        default=20,
-        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
     )
     eval_parser.add_argument(
         "--transform",
         choices=QUERY_TRANSFORMS,
-        default=cfg.transform,
-        help=f"Pre-retrieval query transformation mode (default: {cfg.transform}).",
-    )
-    eval_parser.add_argument(
-        "--model",
-        type=str,
-        default=cfg.embedding_model,
-        help=f"SentenceTransformer model name (default: {cfg.embedding_model}).",
+        default=None,
+        help="Pre-retrieval query transformation override (defaults to config retrieval.transform).",
     )
     eval_parser.add_argument(
         "--retrieval-only",
@@ -759,61 +528,13 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="Re-download the dataset slice and rebuild the eval index.",
     )
-    eval_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=cfg.ollama_model,
-        help=f"Local Ollama model name (default: {cfg.ollama_model}).",
-    )
-    eval_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=cfg.ollama_url,
-        help="Ollama generate endpoint URL.",
-    )
-    eval_parser.set_defaults(handler=_cmd_eval)
+    eval_parser.set_defaults(handler=_cmd_eval, needs_config=True)
 
     mcp_parser = subparsers.add_parser(
         "mcp",
         help="Start the local Memoar MCP server over stdio transport.",
     )
-    mcp_parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=None,
-        help="Override Markdown knowledge base directory (defaults to MEMOAR_DATA_DIR / repo / XDG).",
-    )
-    mcp_parser.add_argument(
-        "--index-dir",
-        type=Path,
-        default=None,
-        help="Override vector index directory (defaults to MEMOAR_INDEX_DIR / repo / XDG).",
-    )
-    mcp_parser.add_argument(
-        "--strategy",
-        choices=RETRIEVAL_STRATEGIES,
-        default=None,
-        help="Override default retrieval strategy.",
-    )
-    mcp_parser.add_argument(
-        "--transform",
-        choices=QUERY_TRANSFORMS,
-        default=None,
-        help="Override default pre-retrieval query transformation.",
-    )
-    mcp_parser.add_argument(
-        "--ollama-model",
-        type=str,
-        default=None,
-        help="Override local Ollama model name.",
-    )
-    mcp_parser.add_argument(
-        "--ollama-url",
-        type=str,
-        default=None,
-        help="Override Ollama generate endpoint URL.",
-    )
-    mcp_parser.set_defaults(handler=_cmd_mcp)
+    mcp_parser.set_defaults(handler=_cmd_mcp, needs_config=True)
 
     return parser
 
@@ -823,7 +544,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        args.handler(args)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        cfg = (
+            MemoarConfig.resolve(config_path=args.config)
+            if getattr(args, "needs_config", True)
+            else None
+        )
+        args.handler(args, cfg)
+    except (FileNotFoundError, FileExistsError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

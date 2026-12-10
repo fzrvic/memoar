@@ -1,0 +1,47 @@
+{
+  "paths": {
+    "data_dir": "./data",
+    "index_dir": "./index",
+    "eval_dir": "./eval"
+  },
+  "models": {
+    "embedding": "sentence-transformers/all-MiniLM-L6-v2",
+    "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "ollama_model": "phi4-mini",
+    "ollama_url": "http://localhost:11434/api/generate"
+  },
+  "ingest": {
+    "chunk_size": 400,
+    "overlap": 80,
+    "hierarchical": false,
+    "parent_size": 1600,
+    "parent_overlap": 160,
+    "child_size": 280,
+    "child_overlap": 50,
+    "contextualize": "structural"
+  },
+  "retrieval": {
+    "strategy": "hybrid-rerank",
+    "top_k": 5,
+    "candidate_k": 20,
+    "rrf_k": 60,
+    "transform": "none",
+    "num_variations": 3,
+    "max_subquestions": 4,
+    "expand_parents": null,
+    "self_query": false
+  },
+  "conversation": {
+    "max_turns": 6,
+    "max_chars": 4000,
+    "max_sessions": 64,
+    "rewrite_query": true,
+    "include_history_in_prompt": true
+  },
+  "eval": {
+    "dataset": "galileo-ai/ragbench",
+    "subset": "techqa",
+    "split": "test",
+    "num_questions": 15
+  }
+}

@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from memoar.config import MemoarConfig, default_config_dict, normalize_ollama_url
+from memoar.config import (
+    MemoarConfig,
+    default_config_dict,
+    mask_api_key,
+    normalize_llm_provider,
+    normalize_ollama_url,
+    normalize_openai_base_url,
+)
 
 
 def test_normalize_ollama_url() -> None:
@@ -197,3 +204,92 @@ def test_default_config_dict_is_valid_when_written(tmp_path: Path) -> None:
     assert cfg.data_dir == (tmp_path / "data").resolve()
     assert cfg.index_dir == (tmp_path / "index").resolve()
     assert cfg.eval_dir == (tmp_path / "eval").resolve()
+
+
+def test_normalize_openai_base_url_provider_and_mask_api_key() -> None:
+    assert normalize_openai_base_url("https://api.openai.com/v1/") == "https://api.openai.com/v1"
+    assert (
+        normalize_openai_base_url("https://openrouter.ai/api/v1/chat/completions")
+        == "https://openrouter.ai/api/v1"
+    )
+    assert normalize_openai_base_url("") == "https://api.openai.com/v1"
+    assert normalize_llm_provider("openai-compatible") == "openai"
+    assert normalize_llm_provider("Ollama") == "ollama"
+
+    assert mask_api_key(None) is None
+    assert mask_api_key("   ") is None
+    assert mask_api_key("short") == "***"
+    assert mask_api_key("sk-proj-1234567890abcd") == "sk-...abcd"
+
+
+def test_config_openai_provider_api_key_dotenv_and_redaction(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("MEMOAR_CONFIG", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("CUSTOM_EXT_KEY", raising=False)
+
+    cfg_dir = tmp_path / "ext"
+    cfg_dir.mkdir()
+    (cfg_dir / ".env").write_text("CUSTOM_EXT_KEY=sk-dotenv-secret-9999\n", encoding="utf-8")
+    cfg_file = cfg_dir / "memoar.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "llm_provider": "openai-compatible",
+                    "openai_model": "gpt-4o-mini",
+                    "openai_base_url": "https://api.example.com/v1/chat/completions",
+                    "api_key_env": "CUSTOM_EXT_KEY",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg.llm_provider == "openai"
+    assert cfg.openai_model == "gpt-4o-mini"
+    assert cfg.openai_base_url == "https://api.example.com/v1"
+    assert cfg.api_key == "sk-dotenv-secret-9999"
+    assert cfg.active_llm_model == "gpt-4o-mini"
+
+    # to_dict() must mask the secret; to_llm_config() retains the real key
+    serialized = cfg.to_dict()
+    assert serialized["models"]["api_key"] == "sk-...9999"
+    assert "sk-dotenv-secret-9999" not in json.dumps(serialized)
+
+    llm_cfg = cfg.to_llm_config()
+    assert llm_cfg.provider == "openai"
+    assert llm_cfg.model == "gpt-4o-mini"
+    assert llm_cfg.url == "https://api.example.com/v1"
+    assert llm_cfg.api_key == "sk-dotenv-secret-9999"
+
+    # Inline api_key in JSON overrides env/.env
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "llm_provider": "openai",
+                    "api_key": "sk-inline-override-1234",
+                    "api_key_env": "CUSTOM_EXT_KEY",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_inline = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg_inline.api_key == "sk-inline-override-1234"
+    assert cfg_inline.masked_api_key() == "sk-...1234"
+
+
+def test_config_openai_validation_errors(tmp_path: Path) -> None:
+    bad_provider = tmp_path / "bad_provider.json"
+    bad_provider.write_text(json.dumps({"models": {"llm_provider": "anthropic"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="llm_provider"):
+        MemoarConfig.resolve(config_path=bad_provider)
+
+    empty_key = tmp_path / "empty_key.json"
+    empty_key.write_text(json.dumps({"models": {"api_key": "   "}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="models.api_key"):
+        MemoarConfig.resolve(config_path=empty_key)

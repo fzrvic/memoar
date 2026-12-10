@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from memoar.core.chunking import Chunk
+from memoar.core.generation import LLMConfig
 from memoar.core.retrieval import QueryService
 
 
@@ -202,3 +203,37 @@ def test_query_service_ask_llm_modes_error_handling_and_history_flag(monkeypatch
     )
     assert res_no_hist.rewritten_query == "nginx graceful worker reload"
     assert "Recent Conversation:" not in res_no_hist.prompt
+
+
+def test_query_service_ask_openai_compatible_and_errors(monkeypatch) -> None:
+    chunks = [Chunk("nginx.md::0", "nginx.md", "Reload nginx with nginx -s reload.", 0, 34)]
+    qs = QueryService(chunks=chunks, embeddings=np.ones((1, 3), dtype=np.float32), embedder=_FakeEmbedder())
+    ext_cfg = LLMConfig(
+        provider="openai",
+        model="gpt-4o-mini",
+        url="https://api.openai.com/v1",
+        api_key="sk-test-key",
+    )
+
+    monkeypatch.setattr(
+        "memoar.core.retrieval.call_llm",
+        lambda prompt, cfg, **kw: (f"Answered by {cfg.model} [nginx.md].", None),
+    )
+    res_ok = qs.ask("How do I reload nginx?", strategy="bm25", llm="auto", llm_config=ext_cfg)
+    assert res_ok.llm_answer == "Answered by gpt-4o-mini [nginx.md]."
+    assert res_ok.llm_provider == "openai"
+    assert res_ok.llm_model == "gpt-4o-mini"
+    assert res_ok.llm_error is None
+
+    # External provider errors surface even under llm="auto"
+    monkeypatch.setattr(
+        "memoar.core.retrieval.call_llm",
+        lambda prompt, cfg, **kw: (None, "[!] Missing API key for OpenAI-compatible endpoint"),
+    )
+    res_err = qs.ask("How do I reload nginx?", strategy="bm25", llm="auto", llm_config=ext_cfg)
+    assert res_err.llm_answer is None
+    assert res_err.llm_error is not None and "Missing API key" in res_err.llm_error
+    assert res_err.ollama_error == res_err.llm_error
+
+    with pytest.raises(ValueError, match="Requested '--llm openai'"):
+        qs.ask("How do I reload nginx?", strategy="bm25", llm="openai")

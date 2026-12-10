@@ -228,3 +228,49 @@ def test_memoar_service_uses_json_config_defaults(monkeypatch, tmp_path: Path) -
     assert res["strategy"] == "bm25"
     assert res["top_k"] == 1
     assert service.index_status()["config_path"] == str(cfg_path.resolve())
+
+
+def test_memoar_service_openai_provider_and_redacted_status(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    data_dir = tmp_path / "data"
+    index_dir = tmp_path / "index"
+    data_dir.mkdir()
+    (data_dir / "ops.md").write_text("# Ops\nUse `systemctl reload nginx`.", encoding="utf-8")
+
+    save_index(
+        index_dir,
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        chunk_size=400,
+        overlap=80,
+        chunks=[Chunk("ops.md::0", "ops.md", "Use `systemctl reload nginx`.", 0, 34)],
+        embeddings=np.ones((1, 4), dtype=np.float32),
+    )
+
+    cfg = MemoarConfig.resolve(
+        data_dir=data_dir,
+        index_dir=index_dir,
+        eval_dir=tmp_path / "eval",
+        llm_provider="openai",
+        openai_model="gpt-4o-mini",
+        openai_base_url="https://api.openai.com/v1",
+        api_key="sk-secret-value-9876",
+    )
+    service = MemoarService(cfg)
+
+    status = service.index_status()
+    assert status["llm_provider"] == "openai"
+    assert status["llm_model"] == "gpt-4o-mini"
+    assert status["openai_base_url"] == "https://api.openai.com/v1"
+    assert status["api_key_configured"] is True
+    assert "sk-secret-value-9876" not in json.dumps(status)
+
+    monkeypatch.setattr(
+        "memoar.core.retrieval.call_llm",
+        lambda prompt, llm_cfg, **kw: (f"Reload via {llm_cfg.model} [ops.md].", None),
+    )
+    ask_res = service.ask("How to reload?", strategy="bm25")
+    assert ask_res["llm_provider"] == "openai"
+    assert ask_res["model"] == "gpt-4o-mini"
+    assert ask_res["answer"] == "Reload via gpt-4o-mini [ops.md]."
+    assert ask_res["llm_error"] is None

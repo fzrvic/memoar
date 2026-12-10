@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
-from memoar.core.generation import call_ollama
+from memoar.core.generation import LLMConfig, call_llm, call_ollama, resolve_llm_config
 
 DEFAULT_MAX_TURNS = 6
 DEFAULT_MAX_CHARS = 4000
@@ -226,6 +226,7 @@ def rewrite_standalone_query(
     *,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> str:
     """Rewrite a follow-up question into a self-contained search query using conversation history."""
     raw_question = question.strip()
@@ -254,7 +255,11 @@ def rewrite_standalone_query(
         "Standalone Query:"
     )
 
-    rewritten, err = call_ollama(prompt, ollama_model, ollama_url)
+    if llm_config is not None and llm_config.provider != "ollama":
+        rewritten, err = call_llm(prompt, llm_config)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        rewritten, err = call_ollama(prompt, cfg.model, cfg.url)
     if err is not None or not rewritten:
         return raw_question
 

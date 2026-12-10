@@ -84,6 +84,9 @@ def test_cli_parser_supports_streamlined_subcommands_and_config_flag() -> None:
     assert args_cmp_hier.command == "compare-hierarchical"
     assert args_cmp_hier.top_k == 3
 
+    args_openai = parser.parse_args(["query", "hello", "--llm", "openai"])
+    assert args_openai.llm == "openai"
+
 
 def test_cli_rejects_removed_static_flags() -> None:
     parser = build_parser()

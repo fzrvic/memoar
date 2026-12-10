@@ -44,7 +44,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         "memoar",
         instructions=(
             "Local RAG knowledge base over Markdown runbooks and notes. "
-            "Use memoar_search for fast chunk retrieval, memoar_ask for grounded Q&A via Ollama, "
+            "Use memoar_search for fast chunk retrieval, memoar_ask for grounded Q&A via the configured LLM (Ollama or OpenAI-compatible), "
             "memoar_list_sources / memoar_read_document to inspect full source files, and "
             "memoar_ingest to rebuild the local index."
         ),
@@ -84,9 +84,9 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         name="memoar_ask",
         description=(
             "Retrieve relevant context from the local knowledge base and generate a grounded "
-            "answer with inline citations via local Ollama. Optionally pass session_id for "
-            "multi-turn conversational memory, strategy/transform overrides for experimentation, "
-            "and self_query / metadata_filter for structured metadata filtering."
+            "answer with inline citations via the configured LLM (Ollama or OpenAI-compatible). "
+            "Optionally pass session_id for multi-turn conversational memory, strategy/transform "
+            "overrides for experimentation, and self_query / metadata_filter for structured metadata filtering."
         ),
     )
     def memoar_ask(
@@ -105,7 +105,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 strategy=strategy,
                 transform=transform,
                 top_k=top_k,
-                llm="ollama",
+                llm="auto",
                 session_id=session_id,
                 self_query=self_query,
                 metadata_filter=metadata_filter,

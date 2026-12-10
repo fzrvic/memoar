@@ -96,6 +96,10 @@ ollama pull phi4-mini
 uv run memoar query "When is a postmortem due?"
 ```
 
+External OpenAI-compatible LLM generation (OpenAI, OpenRouter, Groq, vLLM, LM Studio, etc.):
+
+Set `"llm_provider": "openai"` in `memoar.json` under `"models"` along with `"openai_model"` and `"openai_base_url"`. Provide your API key either in `.env` (auto-loaded if present, e.g. `OPENAI_API_KEY=sk-...` matching `"api_key_env"`) or directly in `memoar.json` via `"api_key"` (automatically redacted in `memoar config show` and MCP `memoar://config`). You can also override per query with `--llm openai` or `--llm ollama`.
+
 ### 3. Compare Retrieval Strategies & Inspect Chunk Boundaries
 
 ```bash

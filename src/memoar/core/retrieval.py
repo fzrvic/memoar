@@ -19,7 +19,14 @@ from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
-from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama
+from memoar.core.generation import (
+    LLMConfig,
+    QueryResult,
+    build_grounded_prompt,
+    call_llm,
+    call_ollama,
+    resolve_llm_config,
+)
 from memoar.core.hierarchical import ParentSection, expand_to_parents
 from memoar.core.metadata import (
     FilterGroup,
@@ -249,6 +256,7 @@ class QueryService:
         max_subquestions: int = 4,
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
+        llm_config: LLMConfig | None = None,
         allowed_indices: set[int] | None = None,
         expand_parents: bool | None = None,
     ) -> tuple[list[tuple[Chunk, float]], TransformResult]:
@@ -265,6 +273,7 @@ class QueryService:
             max_subquestions=max_subquestions,
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=llm_config,
         )
         if not self.chunks or (allowed_indices is not None and not allowed_indices):
             return [], tr
@@ -358,6 +367,7 @@ class QueryService:
         reference_date: date | None = None,
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
+        llm_config: LLMConfig | None = None,
     ) -> tuple[str, FilterGroup | None, set[int] | None]:
         """Resolve explicit or LLM-extracted metadata filters and matching chunk indices."""
         explicit_group: FilterGroup | None = None
@@ -375,6 +385,7 @@ class QueryService:
                 reference_date=reference_date,
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
+                llm_config=llm_config,
             )
             semantic_query = plan.semantic_query or question
             sq_group = plan.filter
@@ -402,6 +413,7 @@ class QueryService:
         llm: str = "auto",
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
+        llm_config: LLMConfig | None = None,
         history: Sequence[ConversationTurn] | str | None = None,
         rewrite_query: bool = True,
         include_history_in_prompt: bool = True,
@@ -412,7 +424,25 @@ class QueryService:
         reference_date: date | None = None,
         expand_parents: bool | None = None,
     ) -> QueryResult:
-        """Retrieve top-k chunks and optionally generate a grounded answer via Ollama."""
+        """Retrieve top-k chunks and optionally generate a grounded answer via configured LLM."""
+        active_llm_config = resolve_llm_config(
+            llm_config,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+        )
+        if llm == "ollama" and active_llm_config.provider != "ollama":
+            active_llm_config = LLMConfig(
+                provider="ollama",
+                model=ollama_model,
+                url=ollama_url,
+                timeout=active_llm_config.timeout,
+            )
+        elif llm == "openai" and active_llm_config.provider != "openai":
+            raise ValueError(
+                "Requested '--llm openai', but no OpenAI-compatible LLMConfig was provided."
+            )
+        llm_enabled = llm in ("auto", "ollama", "openai")
+
         if history is None:
             history_text = ""
         elif isinstance(history, str):
@@ -422,12 +452,13 @@ class QueryService:
 
         search_query = question
         rewritten_query: str | None = None
-        if history_text and rewrite_query and llm in ("auto", "ollama"):
+        if history_text and rewrite_query and llm_enabled:
             candidate = rewrite_standalone_query(
                 question,
                 history_text,
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
+                llm_config=active_llm_config,
             )
             search_query = candidate
             if candidate and candidate != question.strip():
@@ -435,11 +466,12 @@ class QueryService:
 
         semantic_query, active_filter, allowed_indices = self.resolve_filter_and_query(
             search_query,
-            self_query=self_query and (llm in ("auto", "ollama")),
+            self_query=self_query and llm_enabled,
             metadata_filter=metadata_filter,
             reference_date=reference_date,
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=active_llm_config,
         )
         matched_chunk_count = len(allowed_indices) if allowed_indices is not None else None
         applied_filter_dict = active_filter.to_dict() if active_filter is not None else None
@@ -460,6 +492,7 @@ class QueryService:
                 num_variations=num_variations,
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
+                llm_config=active_llm_config,
                 allowed_indices=allowed_indices,
                 expand_parents=expand_parents,
             )
@@ -486,22 +519,31 @@ class QueryService:
         )
 
         llm_answer: str | None = None
-        ollama_error: str | None = None
+        llm_error: str | None = None
         if not retrieved and active_filter is not None:
-            if llm in ("auto", "ollama"):
+            if llm_enabled:
                 llm_answer = "No indexed documents match the requested metadata filters."
-        elif llm in ("auto", "ollama"):
-            llm_answer, err = call_ollama(prompt, ollama_model, ollama_url)
+        elif llm_enabled:
+            if active_llm_config.provider != "ollama":
+                llm_answer, err = call_llm(prompt, active_llm_config)
+            else:
+                llm_answer, err = call_ollama(
+                    prompt, active_llm_config.model, active_llm_config.url
+                )
             if llm_answer is None and err is not None:
-                if llm == "ollama" or err.startswith("[!] Ollama returned HTTP"):
-                    ollama_error = err
+                if (
+                    llm in ("ollama", "openai")
+                    or active_llm_config.provider != "ollama"
+                    or err.startswith("[!] Ollama returned HTTP")
+                ):
+                    llm_error = err
 
         return QueryResult(
             question=question,
             retrieved=retrieved,
             prompt=prompt,
             llm_answer=llm_answer,
-            ollama_error=ollama_error,
+            ollama_error=llm_error,
             strategy=strategy,
             rewritten_query=rewritten_query,
             transform_mode=transform_mode,
@@ -512,4 +554,7 @@ class QueryService:
             matched_chunk_count=matched_chunk_count,
             parent_expanded=parent_expanded,
             parent_count=len(retrieved) if parent_expanded else None,
+            llm_provider=active_llm_config.provider,
+            llm_model=active_llm_config.model,
+            llm_error=llm_error,
         )

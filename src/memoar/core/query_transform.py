@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 
 from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
-from memoar.core.generation import call_ollama
+from memoar.core.generation import LLMConfig, call_llm, call_ollama, resolve_llm_config
 
 QUERY_TRANSFORMS = ("none", "multi-query", "hyde", "decompose", "auto")
 _AUTO_CHOICES = ("none", "multi-query", "hyde", "decompose")
@@ -89,6 +89,7 @@ def generate_multi_queries(
     num_variations: int = 3,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> list[str]:
     """Generate diverse search query variations, always keeping the original question first."""
     raw_q = question.strip()
@@ -109,7 +110,11 @@ def generate_multi_queries(
         "Query Variations:"
     )
 
-    response, err = call_ollama(prompt, ollama_model, ollama_url, temperature=0.2)
+    if llm_config is not None and llm_config.provider != "ollama":
+        response, err = call_llm(prompt, llm_config, temperature=0.2)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        response, err = call_ollama(prompt, cfg.model, cfg.url, temperature=0.2)
     if err is not None or not response:
         return [raw_q]
 
@@ -126,6 +131,7 @@ def generate_hypothetical_document(
     *,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> str | None:
     """Generate a concise hypothetical document excerpt (HyDE) to bridge vocabulary gaps."""
     raw_q = question.strip()
@@ -143,7 +149,11 @@ def generate_hypothetical_document(
         "Passage:"
     )
 
-    response, err = call_ollama(prompt, ollama_model, ollama_url, temperature=0.2)
+    if llm_config is not None and llm_config.provider != "ollama":
+        response, err = call_llm(prompt, llm_config, temperature=0.2)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        response, err = call_ollama(prompt, cfg.model, cfg.url, temperature=0.2)
     if err is not None or not response:
         return None
 
@@ -157,6 +167,7 @@ def decompose_question(
     max_subquestions: int = 4,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> list[str]:
     """Break a complex or multi-part question into 2-4 focused sub-questions."""
     raw_q = question.strip()
@@ -177,7 +188,11 @@ def decompose_question(
         "Sub-questions:"
     )
 
-    response, err = call_ollama(prompt, ollama_model, ollama_url, temperature=0.0)
+    if llm_config is not None and llm_config.provider != "ollama":
+        response, err = call_llm(prompt, llm_config, temperature=0.0)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        response, err = call_ollama(prompt, cfg.model, cfg.url, temperature=0.0)
     if err is not None or not response:
         return [raw_q]
 
@@ -190,6 +205,7 @@ def classify_query_transform(
     *,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> str:
     """Choose the best query transformation strategy ('none', 'multi-query', 'hyde', or 'decompose')."""
     raw_q = question.strip()
@@ -210,7 +226,11 @@ def classify_query_transform(
         "Choice:"
     )
 
-    response, err = call_ollama(prompt, ollama_model, ollama_url, temperature=0.0)
+    if llm_config is not None and llm_config.provider != "ollama":
+        response, err = call_llm(prompt, llm_config, temperature=0.0)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        response, err = call_ollama(prompt, cfg.model, cfg.url, temperature=0.0)
     if err is not None or not response:
         return "none"
 
@@ -231,6 +251,7 @@ def transform_query(
     max_subquestions: int = 4,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> TransformResult:
     """Apply the requested query transformation mode with safe fallback."""
     if mode not in QUERY_TRANSFORMS:
@@ -242,7 +263,10 @@ def transform_query(
     applied_mode = mode
     if mode == "auto":
         applied_mode = classify_query_transform(
-            raw_q, ollama_model=ollama_model, ollama_url=ollama_url
+            raw_q,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+            llm_config=llm_config,
         )
 
     if applied_mode == "none":
@@ -259,6 +283,7 @@ def transform_query(
             num_variations=num_variations,
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=llm_config,
         )
         return TransformResult(
             mode_requested=mode,
@@ -273,6 +298,7 @@ def transform_query(
             raw_q,
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=llm_config,
         )
         return TransformResult(
             mode_requested=mode,
@@ -288,6 +314,7 @@ def transform_query(
         max_subquestions=max_subquestions,
         ollama_model=ollama_model,
         ollama_url=ollama_url,
+        llm_config=llm_config,
     )
     fallback_used = len(subquestions) == 1 and subquestions[0] == raw_q
     return TransformResult(

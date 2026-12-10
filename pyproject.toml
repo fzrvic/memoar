@@ -7,7 +7,9 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "mcp>=1.2.0",
     "numpy>=1.26.0",
+    "openai>=1.0.0",
     "pymupdf>=2.2",
+    "python-dotenv>=1.0.0",
     "scikit-learn>=1.4.0",
     "sentence-transformers>=3.0.0",
 ]

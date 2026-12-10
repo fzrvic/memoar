@@ -20,7 +20,7 @@ from memoar.config import (
     MemoarConfig,
 )
 from memoar.core.chunking import Chunk
-from memoar.core.generation import call_ollama
+from memoar.core.generation import LLMConfig, call_llm, call_ollama, resolve_llm_config
 from memoar.core.ingest import run_ingest
 from memoar.core.retrieval import QueryService
 
@@ -344,6 +344,7 @@ def _judge_answer(
     answer: str,
     ollama_model: str,
     ollama_url: str,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[float, float, str]:
     excerpts = "\n---\n".join(
         f"[{chunk.source}]\n{chunk.text.strip()}" for chunk, _score in retrieved
@@ -360,9 +361,13 @@ def _judge_answer(
         f"Retrieved Excerpts:\n{excerpts}\n\n"
         f"Answer:\n{answer}\n"
     )
-    raw, err = call_ollama(judge_prompt, ollama_model, ollama_url, json_mode=True)
+    if llm_config is not None and llm_config.provider != "ollama":
+        raw, err = call_llm(judge_prompt, llm_config, json_mode=True)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        raw, err = call_ollama(judge_prompt, cfg.model, cfg.url, json_mode=True)
     if raw is None:
-        raise RuntimeError(err or "Ollama judge call failed.")
+        raise RuntimeError(err or "LLM judge call failed.")
     return _parse_judge_json(raw)
 
 
@@ -386,11 +391,17 @@ def run_eval(
     embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
     retrieval_only: bool = False,
     refresh: bool = False,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> EvalSummary:
     """Run standardized RAG evaluation and persist latest_results.json."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
     resolved_eval_dir = eval_dir if eval_dir is not None else MemoarConfig.resolve().eval_dir
     metadata, questions = ensure_eval_dataset(
         eval_dir=resolved_eval_dir,
@@ -428,9 +439,10 @@ def run_eval(
                 top_k=top_k,
                 strategy=strategy,
                 candidate_k=candidate_k,
-                llm=("none" if retrieval_only else "ollama"),
+                llm=("none" if retrieval_only else active_llm_config.provider),
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
+                llm_config=active_llm_config,
                 transform=transform,
             )
             retrieved = res.retrieved
@@ -477,14 +489,16 @@ def run_eval(
                     top_k=top_k,
                     strategy=strategy,
                     candidate_k=candidate_k,
-                    llm="ollama",
+                    llm=active_llm_config.provider,
                     ollama_model=ollama_model,
                     ollama_url=ollama_url,
+                    llm_config=active_llm_config,
                 )
             if res.llm_answer is None:
                 raise RuntimeError(
-                    res.ollama_error
-                    or "Ollama generation failed. Start Ollama or pass --retrieval-only."
+                    res.llm_error
+                    or res.ollama_error
+                    or "LLM generation failed. Start Ollama / check external API config or pass --retrieval-only."
                 )
 
             answer = res.llm_answer
@@ -509,6 +523,7 @@ def run_eval(
                     answer=answer,
                     ollama_model=ollama_model,
                     ollama_url=ollama_url,
+                    llm_config=active_llm_config,
                 )
                 crag_score = 1 if (faithfulness == 1.0 and answer_relevance == 1.0) else -1
 
@@ -571,7 +586,7 @@ def run_eval(
         strategy=strategy,
         candidate_k=candidate_k,
         embedding_model=embedding_model,
-        ollama_model=ollama_model,
+        ollama_model=active_llm_config.model,
         retrieval_only=retrieval_only,
         doc_recall_at_k=doc_recall_at_k,
         mrr_at_k=mrr_at_k,

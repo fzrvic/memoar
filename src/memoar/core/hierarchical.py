@@ -9,7 +9,7 @@ from typing import Any
 
 from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
 from memoar.core.chunking import Chunk, fixed_size_chunk
-from memoar.core.generation import call_ollama
+from memoar.core.generation import LLMConfig, call_llm, call_ollama, resolve_llm_config
 
 CONTEXTUALIZE_MODES = ("none", "structural", "llm")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -210,6 +210,7 @@ def generate_llm_context_prefix(
     *,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> str | None:
     """Ask local Ollama to situate a child chunk within its parent section (1-2 sentences)."""
     prompt = (
@@ -224,7 +225,11 @@ def generate_llm_context_prefix(
         "Give a short 1-2 sentence context to situate this chunk within the section above "
         "for search retrieval. Answer only with the succinct context."
     )
-    answer, _err = call_ollama(prompt, ollama_model, ollama_url, temperature=0.0)
+    if llm_config is not None and llm_config.provider != "ollama":
+        answer, _err = call_llm(prompt, llm_config, temperature=0.0)
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        answer, _err = call_ollama(prompt, cfg.model, cfg.url, temperature=0.0)
     if answer and answer.strip():
         return " ".join(answer.split())
     return None
@@ -242,6 +247,7 @@ def build_hierarchical_chunks(
     metadata: dict[str, Any] | None = None,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[list[ParentSection], list[Chunk]]:
     """Build parent sections and linked contextualized child chunks for a document."""
     if contextualize not in CONTEXTUALIZE_MODES:
@@ -282,6 +288,7 @@ def build_hierarchical_chunks(
                     parent,
                     ollama_model=ollama_model,
                     ollama_url=ollama_url,
+                    llm_config=llm_config,
                 )
                 if llm_prefix:
                     prefix = f"Document: {source} | Section: {parent.heading_path}\n{llm_prefix}"

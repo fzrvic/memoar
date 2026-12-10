@@ -14,7 +14,7 @@ from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, MemoarConfig
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import ConversationMemory, rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
-from memoar.core.generation import extract_citations
+from memoar.core.generation import LLMConfig, extract_citations, resolve_llm_config
 from memoar.core.query_transform import TransformResult
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
 from memoar.core.store import load_index
@@ -258,8 +258,14 @@ def run_conversational_comparison(
     candidate_k: int = 20,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> ConversationalComparisonReport:
     """Compare stateless raw queries vs. conversational standalone-rewritten queries."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
     service = QueryService.from_index_dir(index_dir)
     memory = ConversationMemory()
     turn_results: list[ConversationalTurnComparison] = []
@@ -281,6 +287,7 @@ def run_conversational_comparison(
             llm="auto",
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=active_llm_config,
             history=history_turns if history_turns else None,
             rewrite_query=bool(history_turns),
         )
@@ -325,7 +332,7 @@ def run_conversational_comparison(
         turns=turn_results,
         strategy=strategy,
         top_k=top_k,
-        ollama_model=ollama_model,
+        ollama_model=active_llm_config.model,
         stateless_recall=sum(1 for t in turn_results if t.stateless_rr > 0) / n,
         conversational_recall=sum(1 for t in turn_results if t.conversational_rr > 0) / n,
         stateless_mrr=sum(t.stateless_rr for t in turn_results) / n,
@@ -481,8 +488,14 @@ def run_conversational_comparison(
     candidate_k: int = 20,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> ConversationalComparisonReport:
     """Compare stateless raw queries vs. conversational standalone-rewritten queries."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
     service = QueryService.from_index_dir(index_dir)
     memory = ConversationMemory()
     turn_results: list[ConversationalTurnComparison] = []
@@ -504,6 +517,7 @@ def run_conversational_comparison(
             llm="auto",
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=active_llm_config,
             history=history_turns if history_turns else None,
             rewrite_query=bool(history_turns),
         )
@@ -548,7 +562,7 @@ def run_conversational_comparison(
         turns=turn_results,
         strategy=strategy,
         top_k=top_k,
-        ollama_model=ollama_model,
+        ollama_model=active_llm_config.model,
         stateless_recall=sum(1 for t in turn_results if t.stateless_rr > 0) / n,
         conversational_recall=sum(1 for t in turn_results if t.conversational_rr > 0) / n,
         stateless_mrr=sum(t.stateless_rr for t in turn_results) / n,
@@ -660,8 +674,14 @@ def run_transform_comparison(
     num_variations: int = 3,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> TransformComparisonReport:
     """Compare none vs. multi-query vs. hyde vs. decompose on curated research paper queries."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
     service = QueryService.from_index_dir(index_dir)
     items: list[TransformQueryComparison] = []
 
@@ -686,6 +706,7 @@ def run_transform_comparison(
                     num_variations=num_variations,
                     ollama_model=ollama_model,
                     ollama_url=ollama_url,
+                    llm_config=active_llm_config,
                 )
             ranked = [RankedChunk(chunk, score) for chunk, score in raw_hits]
             by_mode[mode] = TransformModeResult(
@@ -718,7 +739,7 @@ def run_transform_comparison(
         items=items,
         strategy=strategy,
         top_k=top_k,
-        ollama_model=ollama_model,
+        ollama_model=active_llm_config.model,
         avg_doc_recall=avg_doc_recall,
         avg_mrr=avg_mrr,
     )
@@ -854,8 +875,14 @@ def run_self_query_comparison(
     reference_date: date | None = None,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> SelfQueryComparisonReport:
     """Compare unfiltered hybrid-rerank vs. self-query pre-filtered retrieval."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
     service = QueryService.from_index_dir(index_dir)
     ref_date = reference_date or date(2026, 12, 9)
     if queries is None:
@@ -889,6 +916,7 @@ def run_self_query_comparison(
             reference_date=ref_date,
             ollama_model=ollama_model,
             ollama_url=ollama_url,
+            llm_config=active_llm_config,
         )
         raw_sq = service.retrieve(
             semantic_q,
@@ -936,7 +964,7 @@ def run_self_query_comparison(
         items=items,
         strategy=strategy,
         top_k=top_k,
-        ollama_model=ollama_model,
+        ollama_model=active_llm_config.model,
         reference_date=ref_date.isoformat(),
         avg_filter_precision=avg_fp,
         avg_doc_recall=avg_dr,

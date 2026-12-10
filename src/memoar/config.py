@@ -6,14 +6,23 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from memoar.core.generation import LLMConfig
 
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 DEFAULT_STRATEGY = "hybrid-rerank"
 DEFAULT_TRANSFORM = "none"
+DEFAULT_LLM_PROVIDER = "ollama"
 DEFAULT_OLLAMA_MODEL = "phi4-mini"
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_API_KEY_ENV = "OPENAI_API_KEY"
 
 DEFAULT_CHUNK_SIZE = 400
 DEFAULT_OVERLAP = 80
@@ -41,10 +50,23 @@ DEFAULT_EVAL_NUM_QUESTIONS = 15
 VALID_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
 VALID_TRANSFORMS = ("none", "multi-query", "hyde", "decompose", "auto")
 VALID_CONTEXTUALIZE_MODES = ("none", "structural", "llm")
+VALID_LLM_PROVIDERS = ("ollama", "openai")
 
 _TOP_LEVEL_KEYS = frozenset({"paths", "models", "ingest", "retrieval", "conversation", "eval"})
 _PATHS_KEYS = frozenset({"data_dir", "index_dir", "eval_dir"})
-_MODELS_KEYS = frozenset({"embedding", "reranker", "ollama_model", "ollama_url"})
+_MODELS_KEYS = frozenset(
+    {
+        "embedding",
+        "reranker",
+        "llm_provider",
+        "ollama_model",
+        "ollama_url",
+        "openai_model",
+        "openai_base_url",
+        "api_key",
+        "api_key_env",
+    }
+)
 _INGEST_KEYS = frozenset(
     {
         "chunk_size",
@@ -118,6 +140,60 @@ def normalize_ollama_url(url: str) -> str:
     return f"{cleaned}/api/generate"
 
 
+def normalize_openai_base_url(url: str) -> str:
+    """Normalize an OpenAI-compatible base URL (without trailing /chat/completions)."""
+    cleaned = url.strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_OPENAI_BASE_URL
+    if cleaned.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+    return cleaned or DEFAULT_OPENAI_BASE_URL
+
+
+def normalize_llm_provider(provider: str) -> str:
+    """Normalize and validate an LLM provider name."""
+    cleaned = provider.strip().lower()
+    if cleaned in {"openai-compatible", "openai_compatible"}:
+        cleaned = "openai"
+    if cleaned not in VALID_LLM_PROVIDERS:
+        raise ValueError(
+            f"Config 'models.llm_provider' must be one of {VALID_LLM_PROVIDERS}, got '{provider}'."
+        )
+    return cleaned
+
+
+def mask_api_key(api_key: str | None) -> str | None:
+    """Return a redacted representation of an API key safe for logs and config output."""
+    if api_key is None:
+        return None
+    cleaned = api_key.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= 8:
+        return "***"
+    return f"{cleaned[:3]}...{cleaned[-4:]}"
+
+
+def _load_dotenv_if_present(config_path: Path | None) -> None:
+    """Auto-load .env files without overriding existing process environment variables."""
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append(config_path.parent / ".env")
+    repo_root = detect_repo_root()
+    if repo_root is not None:
+        candidates.append(repo_root / ".env")
+    candidates.append(Path.cwd().resolve() / ".env")
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            load_dotenv(dotenv_path=resolved, override=False)
+
+
 def _resolve_path_value(raw: Path | str, base_dir: Path) -> Path:
     p = Path(raw).expanduser()
     if p.is_absolute():
@@ -147,6 +223,19 @@ def _require_str(section: str, data: dict[str, Any], key: str, default: str) -> 
     val = data[key]
     if not isinstance(val, str) or not val.strip():
         raise ValueError(f"Config '{section}.{key}' must be a non-empty string.")
+    return val.strip()
+
+
+def _require_optional_str(
+    section: str, data: dict[str, Any], key: str, default: str | None
+) -> str | None:
+    if key not in data:
+        return default
+    val = data[key]
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Config '{section}.{key}' must be a non-empty string or null.")
     return val.strip()
 
 
@@ -289,8 +378,13 @@ def default_config_dict() -> dict[str, Any]:
         "models": {
             "embedding": DEFAULT_EMBEDDING_MODEL,
             "reranker": DEFAULT_RERANKER_MODEL,
+            "llm_provider": DEFAULT_LLM_PROVIDER,
             "ollama_model": DEFAULT_OLLAMA_MODEL,
             "ollama_url": DEFAULT_OLLAMA_URL,
+            "openai_model": DEFAULT_OPENAI_MODEL,
+            "openai_base_url": DEFAULT_OPENAI_BASE_URL,
+            "api_key": None,
+            "api_key_env": DEFAULT_API_KEY_ENV,
         },
         "ingest": asdict(IngestConfig()),
         "retrieval": asdict(RetrievalConfig()),
@@ -312,11 +406,59 @@ class MemoarConfig:
     reranker_model: str = DEFAULT_RERANKER_MODEL
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     ollama_url: str = DEFAULT_OLLAMA_URL
+    llm_provider: str = DEFAULT_LLM_PROVIDER
+    openai_model: str = DEFAULT_OPENAI_MODEL
+    openai_base_url: str = DEFAULT_OPENAI_BASE_URL
+    api_key: str | None = None
+    api_key_env: str | None = DEFAULT_API_KEY_ENV
     ingest: IngestConfig = field(default_factory=IngestConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     conversation: ConversationConfig = field(default_factory=ConversationConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     config_path: Path | None = None
+
+    @property
+    def active_llm_model(self) -> str:
+        """Return the active generation model name for the configured provider."""
+        return self.openai_model if self.llm_provider == "openai" else self.ollama_model
+
+    @property
+    def active_llm_url(self) -> str:
+        """Return the active generation endpoint/base URL for the configured provider."""
+        return self.openai_base_url if self.llm_provider == "openai" else self.ollama_url
+
+    def masked_api_key(self) -> str | None:
+        """Return a redacted API key string safe for display or serialization."""
+        return mask_api_key(self.api_key)
+
+    def to_llm_config(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        timeout: int = 120,
+    ) -> LLMConfig:
+        """Build a runtime LLMConfig for the active or overridden provider."""
+        from memoar.core.generation import LLMConfig
+
+        active_provider = (
+            normalize_llm_provider(provider) if provider is not None else self.llm_provider
+        )
+        if active_provider == "openai":
+            return LLMConfig(
+                provider="openai",
+                model=model or self.openai_model,
+                url=self.openai_base_url,
+                api_key=self.api_key,
+                timeout=timeout,
+            )
+        return LLMConfig(
+            provider="ollama",
+            model=model or self.ollama_model,
+            url=self.ollama_url,
+            api_key=None,
+            timeout=timeout,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize resolved configuration to a JSON-compatible dictionary."""
@@ -330,8 +472,13 @@ class MemoarConfig:
             "models": {
                 "embedding": self.embedding_model,
                 "reranker": self.reranker_model,
+                "llm_provider": self.llm_provider,
                 "ollama_model": self.ollama_model,
                 "ollama_url": self.ollama_url,
+                "openai_model": self.openai_model,
+                "openai_base_url": self.openai_base_url,
+                "api_key": self.masked_api_key(),
+                "api_key_env": self.api_key_env,
             },
             "ingest": asdict(self.ingest),
             "retrieval": asdict(self.retrieval),
@@ -353,9 +500,15 @@ class MemoarConfig:
         reranker_model: str | None = None,
         ollama_model: str | None = None,
         ollama_url: str | None = None,
+        llm_provider: str | None = None,
+        openai_model: str | None = None,
+        openai_base_url: str | None = None,
+        api_key: str | None = None,
+        api_key_env: str | None = None,
     ) -> MemoarConfig:
         """Resolve configuration with precedence: explicit arg -> JSON config -> defaults."""
         loaded_path = _discover_config_file(config_path)
+        _load_dotenv_if_present(loaded_path)
         raw: dict[str, Any] = {}
         if loaded_path is not None:
             try:
@@ -528,6 +681,34 @@ class MemoarConfig:
             ollama_url
             or _require_str("models", models_sec, "ollama_url", DEFAULT_OLLAMA_URL)
         )
+        raw_llm_provider = (
+            llm_provider
+            if llm_provider is not None
+            else _require_str("models", models_sec, "llm_provider", DEFAULT_LLM_PROVIDER)
+        )
+        resolved_llm_provider = normalize_llm_provider(raw_llm_provider)
+        resolved_openai_model = (
+            openai_model
+            or _require_str("models", models_sec, "openai_model", DEFAULT_OPENAI_MODEL)
+        )
+        raw_openai_base_url = (
+            openai_base_url
+            or _require_str("models", models_sec, "openai_base_url", DEFAULT_OPENAI_BASE_URL)
+        )
+        resolved_api_key_env = (
+            api_key_env
+            if api_key_env is not None
+            else _require_optional_str("models", models_sec, "api_key_env", DEFAULT_API_KEY_ENV)
+        )
+        resolved_api_key = (
+            api_key
+            if api_key is not None
+            else _require_optional_str("models", models_sec, "api_key", None)
+        )
+        if resolved_api_key is None and resolved_api_key_env:
+            env_key = os.environ.get(resolved_api_key_env, "").strip()
+            if env_key:
+                resolved_api_key = env_key
 
         return cls(
             data_dir=resolved_data,
@@ -539,6 +720,11 @@ class MemoarConfig:
             reranker_model=resolved_reranker,
             ollama_model=resolved_ollama_model,
             ollama_url=normalize_ollama_url(raw_ollama_url),
+            llm_provider=resolved_llm_provider,
+            openai_model=resolved_openai_model,
+            openai_base_url=normalize_openai_base_url(raw_openai_base_url),
+            api_key=resolved_api_key,
+            api_key_env=resolved_api_key_env,
             ingest=ingest_cfg,
             retrieval=retrieval_cfg,
             conversation=conversation_cfg,

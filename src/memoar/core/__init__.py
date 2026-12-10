@@ -8,7 +8,15 @@ from memoar.core.conversation import (
     rewrite_standalone_query,
 )
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
-from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama, format_query_result
+from memoar.core.generation import (
+    LLMConfig,
+    QueryResult,
+    build_grounded_prompt,
+    call_llm,
+    call_ollama,
+    call_openai_compatible,
+    format_query_result,
+)
 from memoar.core.hierarchical import (
     CONTEXTUALIZE_MODES,
     ParentSection,
@@ -52,6 +60,7 @@ __all__ = [
     "FilterGroup",
     "IndexData",
     "IngestResult",
+    "LLMConfig",
     "LocalEmbedder",
     "MemoarService",
     "ParentSection",
@@ -64,7 +73,9 @@ __all__ = [
     "TransformResult",
     "build_grounded_prompt",
     "build_hierarchical_chunks",
+    "call_llm",
     "call_ollama",
+    "call_openai_compatible",
     "classify_query_transform",
     "cosine_similarity",
     "decompose_question",

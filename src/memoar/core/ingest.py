@@ -13,6 +13,7 @@ from memoar.config import (
 )
 from memoar.core.chunking import Chunk, fixed_size_chunk, load_documents_with_metadata
 from memoar.core.embeddings import LocalEmbedder
+from memoar.core.generation import LLMConfig
 from memoar.core.hierarchical import ParentSection, build_hierarchical_chunks
 from memoar.core.metadata import infer_metadata_schema
 from memoar.core.store import save_index
@@ -52,6 +53,7 @@ def run_ingest(
     contextualize: str = "structural",
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> IngestResult:
     """Load Markdown and PDF files, chunk them, embed them, and persist the vector index."""
     cfg = MemoarConfig.resolve(
@@ -60,7 +62,16 @@ def run_ingest(
         embedding_model=model,
         ollama_model=ollama_model,
         ollama_url=ollama_url,
+        llm_provider=llm_config.provider if llm_config is not None else None,
+        openai_model=(
+            llm_config.model if llm_config is not None and llm_config.provider == "openai" else None
+        ),
+        openai_base_url=(
+            llm_config.url if llm_config is not None and llm_config.provider == "openai" else None
+        ),
+        api_key=llm_config.api_key if llm_config is not None else None,
     )
+    active_llm_config = llm_config or cfg.to_llm_config()
     documents = load_documents_with_metadata(cfg.data_dir)
 
     all_chunks: list[Chunk] = []
@@ -81,6 +92,7 @@ def run_ingest(
                 metadata=meta,
                 ollama_model=cfg.ollama_model,
                 ollama_url=cfg.ollama_url,
+                llm_config=active_llm_config,
             )
             for parent in doc_parents:
                 parents_by_id[parent.parent_id] = parent

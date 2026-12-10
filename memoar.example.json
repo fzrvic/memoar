@@ -7,8 +7,13 @@
   "models": {
     "embedding": "sentence-transformers/all-MiniLM-L6-v2",
     "reranker": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "llm_provider": "ollama",
     "ollama_model": "phi4-mini",
-    "ollama_url": "http://localhost:11434/api/generate"
+    "ollama_url": "http://localhost:11434/api/generate",
+    "openai_model": "gpt-4o-mini",
+    "openai_base_url": "https://api.openai.com/v1",
+    "api_key": null,
+    "api_key_env": "OPENAI_API_KEY"
   },
   "ingest": {
     "chunk_size": 400,

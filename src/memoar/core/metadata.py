@@ -10,7 +10,7 @@ from datetime import date
 from typing import Any, Literal
 
 from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
-from memoar.core.generation import call_ollama
+from memoar.core.generation import LLMConfig, call_llm, call_ollama, resolve_llm_config
 
 FILTER_OPERATORS = ("eq", "ne", "lt", "lte", "gt", "gte", "contains", "in")
 _OP_ALIASES = {
@@ -498,6 +498,7 @@ def extract_self_query(
     reference_date: date | None = None,
     ollama_model: str = DEFAULT_OLLAMA_MODEL,
     ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
 ) -> SelfQueryPlan:
     """Use local Ollama (JSON mode) to split a natural-language query into semantic text + filters."""
     raw_q = question.strip()
@@ -526,13 +527,22 @@ def extract_self_query(
         "JSON:"
     )
 
-    response, err = call_ollama(
-        prompt,
-        ollama_model,
-        ollama_url,
-        temperature=0.0,
-        json_mode=True,
-    )
+    if llm_config is not None and llm_config.provider != "ollama":
+        response, err = call_llm(
+            prompt,
+            llm_config,
+            temperature=0.0,
+            json_mode=True,
+        )
+    else:
+        cfg = resolve_llm_config(llm_config, ollama_model=ollama_model, ollama_url=ollama_url)
+        response, err = call_ollama(
+            prompt,
+            cfg.model,
+            cfg.url,
+            temperature=0.0,
+            json_mode=True,
+        )
     if err is not None or not response:
         return SelfQueryPlan(
             semantic_query=raw_q,

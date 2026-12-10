@@ -62,6 +62,7 @@ def _cmd_ingest(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
         contextualize=ing.contextualize,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
     )
     print(format_ingest_result(result))
 
@@ -84,6 +85,9 @@ def _print_query_turn(
         if args.expand_parents is not None
         else cfg.retrieval.expand_parents
     )
+    llm_config = cfg.to_llm_config(
+        provider=(args.llm if args.llm in ("ollama", "openai") else None)
+    )
     result = service.ask(
         question,
         top_k=top_k,
@@ -92,6 +96,7 @@ def _print_query_turn(
         llm=args.llm,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=llm_config,
         history=history,
         rewrite_query=cfg.conversation.rewrite_query,
         include_history_in_prompt=cfg.conversation.include_history_in_prompt,
@@ -108,10 +113,13 @@ def _print_query_turn(
             llm=args.llm,
             ollama_model=cfg.ollama_model,
             show_prompt=args.show_prompt,
+            llm_provider=result.llm_provider,
+            llm_model=result.llm_model,
         )
     )
-    if result.ollama_error:
-        print(f"\n{result.ollama_error}", file=sys.stderr)
+    err_msg = result.llm_error or result.ollama_error
+    if err_msg:
+        print(f"\n{err_msg}", file=sys.stderr)
     if memory is not None and result.llm_answer is not None:
         memory.append(
             question,
@@ -212,6 +220,7 @@ def _cmd_compare_conversational(args: argparse.Namespace, cfg: MemoarConfig) -> 
         candidate_k=cfg.retrieval.candidate_k,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
     )
     print(format_conversational_comparison_report(report))
 
@@ -225,6 +234,7 @@ def _cmd_compare_transforms(args: argparse.Namespace, cfg: MemoarConfig) -> None
         num_variations=cfg.retrieval.num_variations,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
     )
     print(format_transform_comparison_report(report))
 
@@ -239,6 +249,7 @@ def _cmd_compare_self_query(args: argparse.Namespace, cfg: MemoarConfig) -> None
         reference_date=ref_date,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
     )
     print(format_self_query_comparison_report(report))
 
@@ -272,6 +283,7 @@ def _cmd_eval(args: argparse.Namespace, cfg: MemoarConfig) -> None:
         embedding_model=cfg.embedding_model,
         ollama_model=cfg.ollama_model,
         ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
         retrieval_only=args.retrieval_only,
         refresh=args.refresh,
         on_progress=_progress,
@@ -357,9 +369,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     query_parser.add_argument(
         "--llm",
-        choices=["auto", "ollama", "none"],
+        choices=["auto", "ollama", "openai", "none"],
         default="auto",
-        help="Generation mode: auto (use Ollama if running), ollama, or none (default: auto).",
+        help="Generation mode: auto (use configured llm_provider), ollama, openai, or none (default: auto).",
     )
     query_parser.add_argument(
         "--show-prompt",

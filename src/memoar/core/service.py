@@ -133,6 +133,7 @@ class MemoarService:
         )
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
+        active_llm_config = self.config.to_llm_config()
         semantic_query, active_filter, allowed_indices = qs.resolve_filter_and_query(
             query,
             self_query=active_self_query,
@@ -140,6 +141,7 @@ class MemoarService:
             reference_date=ref_date,
             ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
+            llm_config=active_llm_config,
         )
         parent_expanded = qs._should_expand_parents(active_expand_parents)
         if allowed_indices is not None and not allowed_indices:
@@ -159,6 +161,7 @@ class MemoarService:
                 max_subquestions=self.config.retrieval.max_subquestions,
                 ollama_model=self.config.ollama_model,
                 ollama_url=self.config.ollama_url,
+                llm_config=active_llm_config,
                 allowed_indices=allowed_indices,
                 expand_parents=active_expand_parents,
             )
@@ -219,7 +222,7 @@ class MemoarService:
         top_k: int | None = None,
         candidate_k: int | None = None,
         model: str | None = None,
-        llm: str = "ollama",
+        llm: str = "auto",
         session_id: str | None = None,
         rewrite_query: bool | None = None,
         transform: str | None = None,
@@ -239,7 +242,11 @@ class MemoarService:
         t0 = time.perf_counter()
         active_strategy = strategy or self.config.strategy
         active_transform = transform or self.config.transform
-        active_model = model or self.config.ollama_model
+        active_llm_config = self.config.to_llm_config(
+            provider=(llm if llm in ("ollama", "openai") else None),
+            model=model,
+        )
+        active_model = active_llm_config.model
         active_candidate_k = (
             candidate_k if candidate_k is not None else self.config.retrieval.candidate_k
         )
@@ -272,8 +279,9 @@ class MemoarService:
             strategy=active_strategy,
             candidate_k=active_candidate_k,
             llm=llm,
-            ollama_model=active_model,
+            ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
+            llm_config=active_llm_config,
             history=history,
             rewrite_query=active_rewrite_query,
             include_history_in_prompt=self.config.conversation.include_history_in_prompt,
@@ -310,8 +318,10 @@ class MemoarService:
             "session_id": session_id.strip() if session_id is not None else None,
             "turn_count": len(memory) if memory is not None else 0,
             "strategy": active_strategy,
+            "llm_provider": result.llm_provider,
             "model": active_model,
             "answer": result.llm_answer,
+            "llm_error": result.llm_error,
             "ollama_error": result.ollama_error,
             "citations": citations,
             "latency_ms": latency_ms,
@@ -393,6 +403,7 @@ class MemoarService:
             contextualize=contextualize if contextualize is not None else ing.contextualize,
             ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
+            llm_config=self.config.to_llm_config(),
         )
         # Force reload of index + BM25 on next access (or immediately)
         self._index = None
@@ -501,8 +512,13 @@ class MemoarService:
             "transform": self.config.transform,
             "embedding_model": active_model,
             "reranker_model": self.config.reranker_model,
+            "llm_provider": self.config.llm_provider,
+            "llm_model": self.config.active_llm_model,
             "ollama_model": self.config.ollama_model,
             "ollama_url": self.config.ollama_url,
+            "openai_model": self.config.openai_model,
+            "openai_base_url": self.config.openai_base_url,
+            "api_key_configured": bool(self.config.api_key),
             "num_files": num_files,
             "num_chunks": num_chunks,
             "metadata_schema": metadata_schema,

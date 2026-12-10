@@ -1,6 +1,6 @@
 # Memoar — Local Progressive RAG Lab
 
-A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG** + **#4 Query-Transformation RAG** + **#5 Metadata-Filtered / Self-Query RAG** + **#6 Hierarchical / Contextual RAG** + **#7 Corrective RAG & Self-RAG**), running **100% locally with zero API keys** and managed as a `uv` Python package.
+A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG** + **#4 Query-Transformation RAG** + **#5 Metadata-Filtered / Self-Query RAG** + **#6 Hierarchical / Contextual RAG** + **#7 Corrective RAG & Self-RAG** + **#8 Agentic RAG**), running **100% locally with zero API keys** (or optional OpenAI-compatible endpoints) and managed as a `uv` Python package.
 
 ## Concept Map
 
@@ -20,7 +20,8 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 | Metadata & Self-Query Filtering | [`src/memoar/core/metadata.py`](src/memoar/core/metadata.py) | YAML frontmatter parsing, schema inference, Filter AST (`--filter`), and `phi4-mini` JSON self-query (`--self-query`) |
 | Hierarchical & Contextual RAG | [`src/memoar/core/hierarchical.py`](src/memoar/core/hierarchical.py) | Heading-aware parent–child chunking (`--hierarchical`), contextual prefixes (`--contextualize`), and small-to-big parent expansion |
 | Corrective RAG & Self-RAG | [`src/memoar/core/corrective.py`](src/memoar/core/corrective.py), [`src/memoar/core/web_search.py`](src/memoar/core/web_search.py) | Pre-generation relevance/freshness grading, local query rewriting, web search fallback (`--crag`), and Self-RAG grounding critique |
-| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, `compare_conversational`, `compare_transforms`, `compare_self_query`, `compare_hierarchical`, and `compare_corrective` |
+| Agentic RAG (Multi-Source) | [`src/memoar/core/agent.py`](src/memoar/core/agent.py), [`src/memoar/core/agent_tools.py`](src/memoar/core/agent_tools.py) | Native tool-calling & ReAct JSON agent routing across vector docs, read-only SQLite, JSON issue logs, and web search (`--agent`) |
+| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, `compare_conversational`, `compare_transforms`, `compare_self_query`, `compare_hierarchical`, `compare_corrective`, and `compare_agentic` |
 | Standardized Benchmark Eval | [`src/memoar/core/eval.py`](src/memoar/core/eval.py) | Pulls a cached RAGBench slice and scores retrieval + `phi4-mini` LLM-as-a-judge |
 | Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_*`, `memoar eval`, and `memoar mcp` |
 | Local MCP Stdio Server | [`src/memoar/mcp_server.py`](src/memoar/mcp_server.py) | Exposes `memoar-mcp` (`memoar_search`, `memoar_ask`, `memoar_session`, `memoar_ingest`, `memoar_list_sources`, `memoar_read_document`) |
@@ -35,6 +36,8 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 - [05 — Implementation Plan](docs/05-metadata-filtered-self-query-rag-plan.md)
 - [06 — Hierarchical / Contextual RAG Architecture (*Long Policy / Handbook Assistant*)](docs/06-hierarchical-contextual-rag.md)
 - [07 — Corrective RAG (CRAG) & Self-RAG Architecture (*Self-Checking Tech Assistant*)](docs/07-corrective-self-rag.md)
+- [08 — Agentic RAG Architecture (*Multi-Source Project Assistant*)](docs/08-agentic-rag.md)
+- [08 — Implementation Plan](docs/08-agentic-rag-plan.md)
 - [Query Transformation Guide (Multi-Query, HyDE, Decomposition & Auto)](docs/query-transformation-guide.md)
 - [Query Rewriting & Structured Prompting Guide](docs/query-rewriting-prompt-guide.md)
 - [Evaluation Metrics Guide](docs/evaluation-metrics.md)
@@ -48,10 +51,12 @@ uv sync
 cp memoar.example.json memoar.json   # or: uv run memoar config init
 ```
 
-Inspect the resolved configuration at any time with:
+Inspect the resolved configuration or manage profiles at any time with:
 
 ```bash
 uv run memoar config show
+uv run memoar config profiles
+uv run memoar config use tech
 ```
 
 ## Usage
@@ -75,13 +80,13 @@ uv run memoar query "How do I bounce nginx without dropping traffic?" --strategy
 
 **Research Paper Explorer (arXiv PDFs + Query Transformations):**
 
-Use a dedicated config file (e.g. `memoar.papers.json` with `"data_dir": "./papers"` and `"index_dir": "./index_papers"`):
+Use the `papers` profile in `memoar.json` (with `"data_dir": "./papers"` and `"index_dir": "./index_papers"`):
 
 ```bash
 uv run python scripts/download_papers.py
-uv run memoar --config memoar.papers.json ingest
-uv run memoar --config memoar.papers.json query "how to fix bad search queries before looking up documents" --transform hyde
-uv run memoar --config memoar.papers.json query "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens" --transform decompose --top-k 4
+uv run memoar --profile papers ingest
+uv run memoar --profile papers query "how to fix bad search queries before looking up documents" --transform hyde
+uv run memoar --profile papers query "Compare how Lewis et al. parameterize memory in RAG versus how Self-RAG uses reflection tokens" --transform decompose --top-k 4
 ```
 
 Start an interactive multi-turn Q&A loop (supports `/history`, `/clear`, `/help`):
@@ -112,9 +117,10 @@ uv run memoar compare_transforms
 uv run memoar compare_self_query
 uv run memoar compare_hierarchical
 uv run memoar compare_corrective
+uv run memoar compare_agentic
 ```
 
-*(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, `compare-self-query`, `compare-hierarchical`, and `compare-corrective` are also supported.)*
+*(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, `compare-self-query`, `compare-hierarchical`, `compare-corrective`, and `compare-agentic` are also supported.)*
 
 ### 4. Run Standardized Benchmark Evaluation (RAGBench TechQA)
 

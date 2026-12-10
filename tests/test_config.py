@@ -10,10 +10,12 @@ import pytest
 from memoar.config import (
     MemoarConfig,
     default_config_dict,
+    list_profiles,
     mask_api_key,
     normalize_llm_provider,
     normalize_ollama_url,
     normalize_openai_base_url,
+    set_active_profile,
 )
 
 
@@ -325,4 +327,250 @@ def test_config_corrective_section_and_key_masking(monkeypatch, tmp_path: Path) 
     serialized = cfg.to_dict()
     assert serialized["corrective"]["web_search_api_key"] == "tvl...8888"
     assert "tvly-secret-key-8888" not in json.dumps(serialized)
+
+
+def test_config_agent_section_and_validation(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "memoar.project.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "agent": {
+                    "enabled": True,
+                    "max_steps": 6,
+                    "sqlite_path": "./project_data/project.db",
+                    "issues_path": "./project_data/issues.json",
+                    "max_sql_rows": 15,
+                    "max_issue_results": 8,
+                    "web_search_enabled": False,
+                    "native_tool_calling": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg.agent.enabled is True
+    assert cfg.agent.max_steps == 6
+    assert cfg.agent.sqlite_path == (tmp_path / "project_data" / "project.db").resolve()
+    assert cfg.agent.issues_path == (tmp_path / "project_data" / "issues.json").resolve()
+    assert cfg.agent.max_sql_rows == 15
+    assert cfg.agent.max_issue_results == 8
+    assert cfg.agent.web_search_enabled is False
+    assert cfg.agent.native_tool_calling is True
+
+    serialized = cfg.to_dict()
+    assert serialized["agent"]["enabled"] is True
+    assert serialized["agent"]["sqlite_path"] == str(cfg.agent.sqlite_path)
+
+    bad_steps = tmp_path / "bad_agent.json"
+    bad_steps.write_text(json.dumps({"agent": {"max_steps": 0}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="agent.max_steps"):
+        MemoarConfig.resolve(config_path=bad_steps)
+
+
+def test_config_profiles_merge_and_precedence(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("MEMOAR_CONFIG", raising=False)
+    monkeypatch.delenv("MEMOAR_PROFILE", raising=False)
+
+    cfg_dir = tmp_path / "ws"
+    cfg_dir.mkdir()
+    cfg_file = cfg_dir / "memoar.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "active_profile": "tech",
+                "paths": {
+                    "data_dir": "./data",
+                    "index_dir": "./index",
+                    "eval_dir": "./eval",
+                },
+                "models": {
+                    "llm_provider": "openai",
+                    "openai_model": "base-model",
+                    "ollama_model": "phi4-mini",
+                },
+                "ingest": {
+                    "chunk_size": 400,
+                    "overlap": 80,
+                },
+                "retrieval": {
+                    "strategy": "hybrid-rerank",
+                    "top_k": 5,
+                },
+                "corrective": {
+                    "enabled": False,
+                    "web_search_provider": "tavily",
+                },
+                "profiles": {
+                    "tech": {
+                        "description": "Tech CRAG assistant",
+                        "paths": {
+                            "data_dir": "./tech_docs",
+                            "index_dir": "./index_tech",
+                        },
+                        "corrective": {
+                            "enabled": True,
+                        },
+                    },
+                    "project": {
+                        "description": "Project agentic assistant",
+                        "paths": {
+                            "data_dir": "./project_data/docs",
+                            "index_dir": "./index_project",
+                        },
+                        "models": {
+                            "openai_model": "project-model",
+                        },
+                        "retrieval": {
+                            "strategy": "hybrid",
+                        },
+                        "agent": {
+                            "enabled": True,
+                            "sqlite_path": "./project_data/project.db",
+                            "issues_path": "./project_data/issues.json",
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. JSON active_profile ("tech") merges onto base sections
+    cfg_tech = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg_tech.active_profile == "tech"
+    assert cfg_tech.available_profiles == ("tech", "project")
+    assert cfg_tech.profile_description == "Tech CRAG assistant"
+    assert cfg_tech.data_dir == (cfg_dir / "tech_docs").resolve()
+    assert cfg_tech.index_dir == (cfg_dir / "index_tech").resolve()
+    assert cfg_tech.eval_dir == (cfg_dir / "eval").resolve()
+    assert cfg_tech.openai_model == "base-model"
+    assert cfg_tech.corrective.enabled is True
+    assert cfg_tech.corrective.web_search_provider == "tavily"
+
+    serialized = cfg_tech.to_dict()
+    assert serialized["active_profile"] == "tech"
+    assert serialized["available_profiles"] == ["tech", "project"]
+
+    # 2. MEMOAR_PROFILE overrides JSON active_profile
+    monkeypatch.setenv("MEMOAR_PROFILE", "project")
+    cfg_env = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg_env.active_profile == "project"
+    assert cfg_env.openai_model == "project-model"
+    assert cfg_env.strategy == "hybrid"
+    assert cfg_env.corrective.enabled is False
+    assert cfg_env.agent.enabled is True
+    assert cfg_env.agent.sqlite_path == (cfg_dir / "project_data" / "project.db").resolve()
+    assert cfg_env.agent.issues_path == (cfg_dir / "project_data" / "issues.json").resolve()
+
+    # 3. Explicit profile arg overrides MEMOAR_PROFILE, and explicit strategy overrides profile
+    cfg_explicit = MemoarConfig.resolve(config_path=cfg_file, profile="tech", strategy="bm25")
+    assert cfg_explicit.active_profile == "tech"
+    assert cfg_explicit.strategy == "bm25"
+
+
+def test_config_profiles_validation_errors(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("MEMOAR_PROFILE", raising=False)
+
+    flat_cfg = tmp_path / "flat.json"
+    flat_cfg.write_text(json.dumps({"retrieval": {"strategy": "bm25"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="No profiles are defined"):
+        MemoarConfig.resolve(config_path=flat_cfg, profile="tech")
+
+    multi_cfg = tmp_path / "multi.json"
+    multi_cfg.write_text(
+        json.dumps(
+            {
+                "active_profile": "missing",
+                "profiles": {"tech": {"paths": {"data_dir": "./tech"}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Available profiles: tech"):
+        MemoarConfig.resolve(config_path=multi_cfg)
+
+    bad_name = tmp_path / "bad_name.json"
+    bad_name.write_text(
+        json.dumps({"profiles": {"bad name": {"paths": {"data_dir": "./d"}}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid profiles name"):
+        MemoarConfig.resolve(config_path=bad_name)
+
+    inactive_unknown_key = tmp_path / "inactive_bad.json"
+    inactive_unknown_key.write_text(
+        json.dumps(
+            {
+                "active_profile": "ok",
+                "profiles": {
+                    "ok": {"paths": {"data_dir": "./ok"}},
+                    "broken": {"paths": {"typo_key": "./x"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="profiles.broken.paths"):
+        MemoarConfig.resolve(config_path=inactive_unknown_key)
+
+    nested_profiles = tmp_path / "nested.json"
+    nested_profiles.write_text(
+        json.dumps({"profiles": {"a": {"profiles": {}}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unknown key\\(s\\) in 'profiles.a'"):
+        MemoarConfig.resolve(config_path=nested_profiles)
+
+    merged_overlap_err = tmp_path / "merged_overlap.json"
+    merged_overlap_err.write_text(
+        json.dumps(
+            {
+                "active_profile": "small",
+                "ingest": {"chunk_size": 400, "overlap": 120},
+                "profiles": {"small": {"ingest": {"chunk_size": 100}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ingest.overlap"):
+        MemoarConfig.resolve(config_path=merged_overlap_err)
+
+
+def test_list_and_set_active_profile(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("MEMOAR_PROFILE", raising=False)
+    cfg_file = tmp_path / "memoar.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "active_profile": "runbooks",
+                "profiles": {
+                    "runbooks": {"description": "Default notes", "paths": {"data_dir": "./data"}},
+                    "tech": {
+                        "description": "Tech CRAG",
+                        "paths": {"data_dir": "./tech_docs"},
+                        "corrective": {"enabled": True},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    listed = list_profiles(config_path=cfg_file)
+    assert listed["active_profile"] == "runbooks"
+    assert [p["name"] for p in listed["profiles"]] == ["runbooks", "tech"]
+    assert listed["profiles"][0]["active"] is True
+    assert listed["profiles"][1]["features"]["corrective"] is True
+
+    updated_path = set_active_profile("tech", config_path=cfg_file)
+    assert updated_path == cfg_file.resolve()
+    assert MemoarConfig.resolve(config_path=cfg_file).active_profile == "tech"
+
+    with pytest.raises(ValueError, match="Unknown profile 'nope'"):
+        set_active_profile("nope", config_path=cfg_file)
+
+    set_active_profile(None, config_path=cfg_file)
+    assert MemoarConfig.resolve(config_path=cfg_file).active_profile is None
+
 

@@ -9,7 +9,7 @@ import pytest
 
 from memoar.config import MemoarConfig
 from memoar.core.chunking import Chunk
-from memoar.core.service import MemoarService
+from memoar.core.service import MemoarProfilePool, MemoarService
 from memoar.core.store import save_index
 
 
@@ -274,3 +274,50 @@ def test_memoar_service_openai_provider_and_redacted_status(monkeypatch, tmp_pat
     assert ask_res["model"] == "gpt-4o-mini"
     assert ask_res["answer"] == "Reload via gpt-4o-mini [ops.md]."
     assert ask_res["llm_error"] is None
+
+
+def test_memoar_profile_pool_isolates_indexes_and_switches_profiles(tmp_path: Path) -> None:
+    import json
+
+    (tmp_path / "data_a").mkdir()
+    (tmp_path / "data_b").mkdir()
+    save_index(
+        tmp_path / "index_a",
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        chunk_size=400,
+        overlap=80,
+        chunks=[Chunk("a.md::0", "a.md", "alpha content", 0, 13)],
+        embeddings=np.ones((1, 4), dtype=np.float32),
+    )
+    save_index(
+        tmp_path / "index_b",
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        chunk_size=400,
+        overlap=80,
+        chunks=[Chunk("b.md::0", "b.md", "beta content", 0, 12)],
+        embeddings=np.ones((1, 4), dtype=np.float32),
+    )
+
+    cfg_path = tmp_path / "memoar.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "active_profile": "alpha",
+                "profiles": {
+                    "alpha": {"paths": {"data_dir": "./data_a", "index_dir": "./index_a"}},
+                    "beta": {"paths": {"data_dir": "./data_b", "index_dir": "./index_b"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pool = MemoarProfilePool(MemoarConfig.resolve(config_path=cfg_path))
+    assert pool.active_profile == "alpha"
+    assert pool.active_service.list_sources()["sources"][0]["source"] == "a.md"
+    assert pool.get_service("beta").list_sources()["sources"][0]["source"] == "b.md"
+
+    pool.use_profile("beta")
+    assert pool.active_profile == "beta"
+    assert pool.active_service.list_sources()["sources"][0]["source"] == "b.md"
+    assert pool.active_service.index_status()["active_profile"] == "beta"

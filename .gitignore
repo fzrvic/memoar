@@ -10,6 +10,7 @@ index_recipes/
 index_expenses/
 index_handbook/
 index_tech/
+index_project/
 papers/*.pdf
 eval/
 .env

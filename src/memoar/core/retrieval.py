@@ -13,9 +13,12 @@ from memoar.config import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_RERANKER_MODEL,
+    AgentConfig,
     CorrectiveConfig,
     MemoarConfig,
 )
+from memoar.core.agent import AgentTrace, run_agentic_rag
+from memoar.core.agent_tools import AgentToolkit
 from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import rewrite_standalone_query
@@ -431,6 +434,13 @@ class QueryService:
         self_rag: bool | None = None,
         corrective_config: CorrectiveConfig | None = None,
         web_search_fn: Callable[[str, int], tuple[list[WebSearchResult], str | None]] | None = None,
+        agent: bool = False,
+        max_steps: int | None = None,
+        agent_config: AgentConfig | None = None,
+        sqlite_path: Path | None = None,
+        issues_path: Path | None = None,
+        agent_llm_fn: Callable[[str, LLMConfig, bool], tuple[str | None, str | None]] | None = None,
+        agent_openai_client: Any | None = None,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via configured LLM."""
         active_llm_config = resolve_llm_config(
@@ -471,6 +481,68 @@ class QueryService:
             search_query = candidate
             if candidate and candidate != question.strip():
                 rewritten_query = candidate
+
+        history_for_prompt = history_text if (history_text and include_history_in_prompt) else None
+
+        if agent:
+            active_agent_cfg = agent_config or AgentConfig()
+            active_corr_cfg = corrective_config or CorrectiveConfig()
+            effective_sqlite = sqlite_path if sqlite_path is not None else active_agent_cfg.sqlite_path
+            effective_issues = issues_path if issues_path is not None else active_agent_cfg.issues_path
+            allow_web = (
+                web_search
+                if web_search is not None
+                else active_agent_cfg.web_search_enabled
+            )
+            ws_provider = active_corr_cfg.web_search_provider if allow_web else "none"
+
+            def _agent_retrieve(q: str, k: int) -> list[tuple[Chunk, float]]:
+                return self.retrieve(
+                    q,
+                    top_k=k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                    expand_parents=expand_parents,
+                )
+
+            toolkit = AgentToolkit(
+                retrieve_fn=_agent_retrieve,
+                sqlite_path=effective_sqlite,
+                issues_path=effective_issues,
+                web_search_fn=web_search_fn if allow_web else None,
+                default_top_k=top_k,
+                max_sql_rows=active_agent_cfg.max_sql_rows,
+                max_issue_results=active_agent_cfg.max_issue_results,
+                web_search_provider=ws_provider,
+                web_search_max_results=active_corr_cfg.web_search_max_results,
+                web_search_api_key=active_corr_cfg.web_search_api_key,
+            )
+            agent_chunks, agent_prompt, agent_answer, agent_err, agent_trace = run_agentic_rag(
+                search_query,
+                toolkit,
+                llm_config=active_llm_config,
+                llm_enabled=llm_enabled,
+                agent_config=active_agent_cfg,
+                max_steps=max_steps,
+                history=history_for_prompt,
+                llm_fn=agent_llm_fn,
+                openai_client=agent_openai_client,
+            )
+            return QueryResult(
+                question=question,
+                retrieved=agent_chunks,
+                prompt=agent_prompt,
+                llm_answer=agent_answer,
+                ollama_error=agent_err,
+                strategy=strategy,
+                rewritten_query=rewritten_query,
+                transform_mode="none",
+                parent_expanded=self._should_expand_parents(expand_parents),
+                llm_provider=active_llm_config.provider,
+                llm_model=active_llm_config.model,
+                llm_error=agent_err,
+                agent_trace=agent_trace,
+            )
 
         semantic_query, active_filter, allowed_indices = self.resolve_filter_and_query(
             search_query,
@@ -520,7 +592,6 @@ class QueryService:
             transformed_queries = []
             hypothetical_doc = None
 
-        history_for_prompt = history_text if (history_text and include_history_in_prompt) else None
         corrective_trace: CorrectiveTrace | None = None
 
         if crag and not (not retrieved and active_filter is not None):

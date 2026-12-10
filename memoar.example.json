@@ -1,4 +1,5 @@
 {
+  "active_profile": "runbooks",
   "paths": {
     "data_dir": "./data",
     "index_dir": "./index",
@@ -60,5 +61,101 @@
     "web_search_api_key_env": "TAVILY_API_KEY",
     "self_rag_enabled": true,
     "max_self_rag_retries": 1
+  },
+  "agent": {
+    "enabled": false,
+    "max_steps": 5,
+    "sqlite_path": null,
+    "issues_path": null,
+    "max_sql_rows": 25,
+    "max_issue_results": 10,
+    "web_search_enabled": true,
+    "native_tool_calling": true
+  },
+  "profiles": {
+    "runbooks": {
+      "description": "Personal Notes & Runbook Q&A Bot",
+      "paths": {
+        "data_dir": "./data",
+        "index_dir": "./index"
+      }
+    },
+    "papers": {
+      "description": "Research Paper Explorer (Query-Transformation RAG)",
+      "paths": {
+        "data_dir": "./papers",
+        "index_dir": "./index_papers"
+      },
+      "retrieval": {
+        "transform": "auto"
+      }
+    },
+    "recipes": {
+      "description": "Recipe Assistant (Metadata / Self-Query RAG)",
+      "paths": {
+        "data_dir": "./recipes",
+        "index_dir": "./index_recipes"
+      },
+      "retrieval": {
+        "self_query": true
+      }
+    },
+    "expenses": {
+      "description": "Expense Assistant (Metadata / Self-Query RAG)",
+      "paths": {
+        "data_dir": "./expenses",
+        "index_dir": "./index_expenses"
+      },
+      "retrieval": {
+        "self_query": true
+      }
+    },
+    "handbook": {
+      "description": "Long Policy / Handbook Assistant (Hierarchical RAG)",
+      "paths": {
+        "data_dir": "./handbook",
+        "index_dir": "./index_handbook"
+      },
+      "ingest": {
+        "hierarchical": true
+      },
+      "retrieval": {
+        "expand_parents": true
+      }
+    },
+    "tech": {
+      "description": "Self-Checking Tech Assistant (CRAG + Self-RAG)",
+      "paths": {
+        "data_dir": "./tech_docs",
+        "index_dir": "./index_tech"
+      },
+      "corrective": {
+        "enabled": true,
+        "relevance_threshold": 0.5,
+        "max_rewrites": 1,
+        "web_search_enabled": true,
+        "web_search_provider": "duckduckgo",
+        "web_search_max_results": 3,
+        "self_rag_enabled": true,
+        "max_self_rag_retries": 1
+      }
+    },
+    "project": {
+      "description": "Multi-Source Project Assistant (Agentic RAG)",
+      "paths": {
+        "data_dir": "./project_data/docs",
+        "index_dir": "./index_project"
+      },
+      "agent": {
+        "enabled": true,
+        "max_steps": 5,
+        "sqlite_path": "./project_data/project.db",
+        "issues_path": "./project_data/issues.json",
+        "max_sql_rows": 25,
+        "max_issue_results": 10,
+        "web_search_enabled": true,
+        "native_tool_calling": true
+      }
+    }
   }
 }

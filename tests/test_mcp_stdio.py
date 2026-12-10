@@ -48,10 +48,33 @@ def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
         metadata_schema={"category": {"type": "string", "values": ["runbook"]}},
     )
 
+    tech_dir = tmp_path / "tech_docs"
+    tech_index = tmp_path / "index_tech"
+    tech_dir.mkdir()
+    tech_text = "# Gateway Guide\n\nError ERR_GATEWAY_4012 indicates TLS handshake timeout.\n"
+    (tech_dir / "gateway.md").write_text(tech_text, encoding="utf-8")
+    save_index(
+        tech_index,
+        model="sentence-transformers/all-MiniLM-L6-v2",
+        chunk_size=400,
+        overlap=80,
+        chunks=[
+            Chunk(
+                chunk_id="gateway.md::chunk_0",
+                source="gateway.md",
+                text=tech_text,
+                start_char=0,
+                end_char=len(tech_text),
+            )
+        ],
+        embeddings=np.ones((1, 384), dtype=np.float32),
+    )
+
     config_path = tmp_path / "memoar.json"
     config_path.write_text(
         json.dumps(
             {
+                "active_profile": "runbooks",
                 "paths": {
                     "data_dir": "./data",
                     "index_dir": "./index",
@@ -61,6 +84,22 @@ def _seed_fixture_workspace(tmp_path: Path) -> tuple[Path, Path, Path]:
                     "strategy": "bm25",
                     "transform": "none",
                     "top_k": 3,
+                },
+                "profiles": {
+                    "runbooks": {
+                        "description": "Default runbooks",
+                        "paths": {
+                            "data_dir": "./data",
+                            "index_dir": "./index",
+                        },
+                    },
+                    "tech": {
+                        "description": "Tech gateway docs",
+                        "paths": {
+                            "data_dir": "./tech_docs",
+                            "index_dir": "./index_tech",
+                        },
+                    },
                 },
             }
         ),
@@ -96,6 +135,7 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                     "memoar_ingest",
                     "memoar_list_sources",
                     "memoar_read_document",
+                    "memoar_profiles",
                 }.issubset(tools_by_name.keys())
 
                 # Verify strategy & transform remain available on search/ask while static tuning params are removed
@@ -118,12 +158,13 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 assert "rewrite_query" not in ask_props
 
                 ingest_props = set(tools_by_name["memoar_ingest"].input_schema.get("properties", {}).keys())
-                assert ingest_props == set()
+                assert ingest_props == {"profile"}
 
                 resources_resp = await session.list_resources()
                 resource_uris = {str(res.uri) for res in resources_resp.resources}
                 assert "memoar://index/status" in resource_uris
                 assert "memoar://config" in resource_uris
+                assert "memoar://profiles" in resource_uris
 
                 templates_resp = await session.list_resource_templates()
                 template_uris = {tpl.uri_template for tpl in templates_resp.resource_templates}
@@ -216,5 +257,38 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
 
                 sess_bad = await session.call_tool("memoar_session", {"action": "unknown"})
                 assert sess_bad.is_error
+
+                profiles_read = await session.read_resource("memoar://profiles")
+                profiles_payload = json.loads(profiles_read.contents[0].text)
+                assert profiles_payload["active_profile"] == "runbooks"
+                assert [p["name"] for p in profiles_payload["profiles"]] == ["runbooks", "tech"]
+
+                # Per-call profile override routes to isolated tech index
+                tech_search = await session.call_tool(
+                    "memoar_search",
+                    {"query": "ERR_GATEWAY_4012", "profile": "tech"},
+                )
+                assert not tech_search.is_error
+                tech_payload = json.loads(tech_search.content[0].text)
+                assert tech_payload["results"][0]["source"] == "gateway.md"
+
+                # Switch active profile in memory via memoar_profiles
+                use_res = await session.call_tool(
+                    "memoar_profiles",
+                    {"action": "use", "profile": "tech"},
+                )
+                assert not use_res.is_error
+                use_payload = json.loads(use_res.content[0].text)
+                assert use_payload["active_profile"] == "tech"
+
+                tech_sources = await session.call_tool("memoar_list_sources", {})
+                assert not tech_sources.is_error
+                assert json.loads(tech_sources.content[0].text)["sources"][0]["source"] == "gateway.md"
+
+                bad_profile = await session.call_tool(
+                    "memoar_search",
+                    {"query": "test", "profile": "unknown_profile"},
+                )
+                assert bad_profile.is_error
 
     asyncio.run(_run())

@@ -17,6 +17,7 @@ from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
 from memoar.core.chunking import Chunk
 
 if TYPE_CHECKING:
+    from memoar.core.agent import AgentTrace
     from memoar.core.corrective import CorrectiveTrace
     from memoar.core.web_search import WebSearchResult
 
@@ -76,6 +77,7 @@ class QueryResult:
     llm_model: str | None = None
     llm_error: str | None = None
     corrective_trace: CorrectiveTrace | None = None
+    agent_trace: AgentTrace | None = None
 
     def __post_init__(self) -> None:
         if self.llm_error is None and self.ollama_error is not None:
@@ -362,6 +364,21 @@ def format_query_result(
                 f"utility={check.utility_verdict}"
                 + (f" — {check.reason}" if check.reason else "")
             )
+    if result.agent_trace is not None:
+        at = result.agent_trace
+        tools_str = ", ".join(at.tools_used) if at.tools_used else "(none)"
+        lines.append(
+            f"Agentic RAG [mode={at.mode}, steps={at.total_steps}, stopped={at.stopped_reason}, tools={tools_str}]:"
+        )
+        for step in at.steps:
+            if step.thought:
+                lines.append(f"  [Step {step.step}] Thought: {step.thought}")
+            for tc in step.tool_calls:
+                status_tag = "ok" if tc.ok else "err"
+                lines.append(
+                    f"    -> {tc.tool_name}({json.dumps(tc.arguments, ensure_ascii=False)}) "
+                    f"[{status_tag}] {tc.observation_preview}"
+                )
     if result.transform_mode != "none":
         lines.append(f"Query Transform: {result.transform_mode}")
         if result.hypothetical_doc:

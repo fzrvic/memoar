@@ -10,7 +10,14 @@ from typing import Any
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, CorrectiveConfig, MemoarConfig
+from memoar.config import (
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    AgentConfig,
+    CorrectiveConfig,
+    MemoarConfig,
+)
+from memoar.core.agent import AgentTrace
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import ConversationMemory, rewrite_standalone_query
 from memoar.core.corrective import CorrectiveTrace
@@ -1390,6 +1397,203 @@ def format_corrective_comparison_report(report: CorrectiveComparisonReport) -> s
             f"  CRAG Route Accuracy        : {report.crag_route_accuracy:.4f}",
             f"  Web Fallback Rate          : {report.web_fallback_rate:.4f}",
             f"  Self-RAG Supported Rate    : {report.self_rag_supported_rate:.4f}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+DEFAULT_PROJECT_ASSISTANT_CASES: list[tuple[str, list[str], list[str]]] = [
+    (
+        "What are the automatic canary rollback triggers during deployment?",
+        ["vector_search"],
+        ["1.5%", "350ms"],
+    ),
+    (
+        "Which tier-1 services missed their 99.95% SLA uptime target in week 2026-12-07?",
+        ["sql_query"],
+        ["ledger-worker", "auth-gateway"],
+    ),
+    (
+        "List all open P0 or P1 issues and their current blockers.",
+        ["issue_lookup"],
+        ["INC-107", "INC-108"],
+    ),
+    (
+        "Which service had the highest error rate in week 2026-12-07, what open issues exist for it, and what does the troubleshooting guide recommend to mitigate ERR_LEDGER_429?",
+        ["sql_query", "issue_lookup", "vector_search"],
+        ["ledger-worker", "INC-108", "pause-batch"],
+    ),
+]
+
+
+@dataclass
+class AgenticItemComparison:
+    """Single-source baseline vs. Multi-Source Agentic RAG comparison for one query."""
+
+    question: str
+    expected_tools: list[str]
+    expected_facts: list[str]
+    baseline_fact_recall: float
+    agent_tools_used: list[str]
+    agent_steps: int
+    agent_tool_recall: float
+    agent_fact_recall: float
+    agent_stopped_reason: str
+    trace: AgentTrace | None
+
+
+@dataclass
+class AgenticComparisonReport:
+    """Aggregate report comparing single-source hybrid-rerank vs. Agentic RAG."""
+
+    items: list[AgenticItemComparison]
+    strategy: str
+    top_k: int
+    model: str
+    baseline_avg_fact_recall: float
+    agent_avg_fact_recall: float
+    agent_tool_routing_recall: float
+    agent_avg_steps: float
+
+
+def _fact_recall(text: str | None, expected_facts: list[str]) -> float:
+    if not expected_facts:
+        return 1.0
+    if not text:
+        return 0.0
+    lowered = text.lower()
+    hits = sum(1 for fact in expected_facts if fact.lower() in lowered)
+    return hits / len(expected_facts)
+
+
+def run_agentic_comparison(
+    *,
+    index_dir: Path | None = None,
+    sqlite_path: Path | None = None,
+    issues_path: Path | None = None,
+    strategy: str = "hybrid-rerank",
+    top_k: int = 3,
+    candidate_k: int = 20,
+    max_steps: int = 5,
+    web_search: bool = True,
+    agent_config: AgentConfig | None = None,
+    corrective_config: CorrectiveConfig | None = None,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
+    cases: list[tuple[str, list[str], list[str]]] | None = None,
+    web_search_fn: Any = None,
+    agent_llm_fn: Any = None,
+    agent_openai_client: Any = None,
+) -> AgenticComparisonReport:
+    """Compare single-source hybrid-rerank vs. Multi-Source Agentic RAG."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
+    service = QueryService.from_index_dir(index_dir)
+    active_cases = cases or DEFAULT_PROJECT_ASSISTANT_CASES
+    items: list[AgenticItemComparison] = []
+
+    for question, expected_tools, expected_facts in active_cases:
+        base_res = service.ask(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            llm=active_llm_config.provider,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+            llm_config=active_llm_config,
+        )
+        base_fact_rec = _fact_recall(base_res.llm_answer, expected_facts)
+
+        agent_res = service.ask(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            llm=active_llm_config.provider,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+            llm_config=active_llm_config,
+            agent=True,
+            max_steps=max_steps,
+            web_search=web_search,
+            agent_config=agent_config,
+            corrective_config=corrective_config,
+            sqlite_path=sqlite_path,
+            issues_path=issues_path,
+            web_search_fn=web_search_fn,
+            agent_llm_fn=agent_llm_fn,
+            agent_openai_client=agent_openai_client,
+        )
+        trace = agent_res.agent_trace
+        used_tools = list(trace.tools_used) if trace is not None else []
+        tool_rec = (
+            sum(1 for t in expected_tools if t in used_tools) / len(expected_tools)
+            if expected_tools
+            else 1.0
+        )
+        agent_fact_rec = _fact_recall(agent_res.llm_answer, expected_facts)
+        steps_count = trace.total_steps if trace is not None else 0
+        stopped = trace.stopped_reason if trace is not None else "unknown"
+
+        items.append(
+            AgenticItemComparison(
+                question=question,
+                expected_tools=list(expected_tools),
+                expected_facts=list(expected_facts),
+                baseline_fact_recall=base_fact_rec,
+                agent_tools_used=used_tools,
+                agent_steps=steps_count,
+                agent_tool_recall=tool_rec,
+                agent_fact_recall=agent_fact_rec,
+                agent_stopped_reason=stopped,
+                trace=trace,
+            )
+        )
+
+    n = len(items) or 1
+    return AgenticComparisonReport(
+        items=items,
+        strategy=strategy,
+        top_k=top_k,
+        model=active_llm_config.model,
+        baseline_avg_fact_recall=sum(i.baseline_fact_recall for i in items) / n,
+        agent_avg_fact_recall=sum(i.agent_fact_recall for i in items) / n,
+        agent_tool_routing_recall=sum(i.agent_tool_recall for i in items) / n,
+        agent_avg_steps=sum(i.agent_steps for i in items) / n,
+    )
+
+
+def format_agentic_comparison_report(report: AgenticComparisonReport) -> str:
+    """Format an AgenticComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Agentic RAG (Multi-Source Project Assistant) Comparison [strategy={report.strategy}, top_k={report.top_k}, model={report.model}]",
+        "=" * 78,
+    ]
+    for idx, item in enumerate(report.items, start=1):
+        lines.append(f"\n[{idx}] {item.question}")
+        lines.append(f"  Expected Tools : {', '.join(item.expected_tools)}")
+        lines.append(
+            f"  Baseline       : FactRecall={item.baseline_fact_recall:.2f} (vector-only)"
+        )
+        lines.append(
+            f"  Agentic RAG    : Tools=[{', '.join(item.agent_tools_used) or '(none)'}] | "
+            f"Steps={item.agent_steps} | ToolRecall={item.agent_tool_recall:.2f} | "
+            f"FactRecall={item.agent_fact_recall:.2f} | stopped={item.agent_stopped_reason}"
+        )
+
+    lines.extend(
+        [
+            "\n" + "=" * 78,
+            f"Summary Metrics ({len(report.items)} Queries):",
+            f"  Baseline Vector-Only Fact Recall : {report.baseline_avg_fact_recall:.4f}",
+            f"  Agentic Multi-Source Fact Recall : {report.agent_avg_fact_recall:.4f}",
+            f"  Agentic Tool Routing Recall      : {report.agent_tool_routing_recall:.4f}",
+            f"  Agentic Avg Steps                : {report.agent_avg_steps:.2f}",
         ]
     )
     return "\n".join(lines)

@@ -26,15 +26,15 @@ Standard RAG assumes retrieved chunks are always relevant and up-to-date, and as
 
 ```bash
 # 1. Ingest the tech_docs/ corpus into index_tech/
-uv run memoar --config memoar.tech.json ingest
+uv run memoar --profile tech ingest
 
 # 2. Query with CRAG + Self-RAG enabled
-uv run memoar --config memoar.tech.json query "What does ERR_GATEWAY_4012 mean?" --crag
-uv run memoar --config memoar.tech.json query "Why do migrations hang with prepared statements?" --crag
-uv run memoar --config memoar.tech.json query "How does HTTP/3 QUIC 0-RTT work?" --crag
+uv run memoar --profile tech query "What does ERR_GATEWAY_4012 mean?" --crag
+uv run memoar --profile tech query "Why do migrations hang with prepared statements?" --crag
+uv run memoar --profile tech query "How does HTTP/3 QUIC 0-RTT work?" --crag
 
 # 3. Compare baseline hybrid-rerank vs. CRAG + Self-RAG
-uv run memoar --config memoar.tech.json compare_corrective
+uv run memoar --profile tech compare_corrective
 
 # 4. Run RAGBench TechQA eval with CRAG (closed-book, no web search)
 uv run memoar eval --crag --no-web-search

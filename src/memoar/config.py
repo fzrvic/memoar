@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -54,6 +55,10 @@ DEFAULT_WEB_SEARCH_MAX_RESULTS = 3
 DEFAULT_WEB_SEARCH_API_KEY_ENV = "TAVILY_API_KEY"
 DEFAULT_SELF_RAG_MAX_RETRIES = 1
 
+DEFAULT_AGENT_MAX_STEPS = 5
+DEFAULT_AGENT_MAX_SQL_ROWS = 25
+DEFAULT_AGENT_MAX_ISSUE_RESULTS = 10
+
 VALID_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
 VALID_TRANSFORMS = ("none", "multi-query", "hyde", "decompose", "auto")
 VALID_CONTEXTUALIZE_MODES = ("none", "structural", "llm")
@@ -61,8 +66,33 @@ VALID_LLM_PROVIDERS = ("ollama", "openai")
 VALID_WEB_SEARCH_PROVIDERS = ("duckduckgo", "tavily", "none")
 
 _TOP_LEVEL_KEYS = frozenset(
-    {"paths", "models", "ingest", "retrieval", "conversation", "eval", "corrective"}
+    {
+        "active_profile",
+        "profiles",
+        "paths",
+        "models",
+        "ingest",
+        "retrieval",
+        "conversation",
+        "eval",
+        "corrective",
+        "agent",
+    }
 )
+_PROFILE_KEYS = frozenset(
+    {
+        "description",
+        "paths",
+        "models",
+        "ingest",
+        "retrieval",
+        "conversation",
+        "eval",
+        "corrective",
+        "agent",
+    }
+)
+_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _PATHS_KEYS = frozenset({"data_dir", "index_dir", "eval_dir"})
 _MODELS_KEYS = frozenset(
     {
@@ -118,6 +148,18 @@ _CORRECTIVE_KEYS = frozenset(
         "web_search_api_key_env",
         "self_rag_enabled",
         "max_self_rag_retries",
+    }
+)
+_AGENT_KEYS = frozenset(
+    {
+        "enabled",
+        "max_steps",
+        "sqlite_path",
+        "issues_path",
+        "max_sql_rows",
+        "max_issue_results",
+        "web_search_enabled",
+        "native_tool_calling",
     }
 )
 
@@ -231,14 +273,82 @@ def _check_unknown_keys(section: str, data: dict[str, Any], allowed: frozenset[s
         raise ValueError(f"Unknown key(s) in '{section}': {', '.join(unknown)}")
 
 
-def _require_section(raw: dict[str, Any], key: str, allowed_keys: frozenset[str]) -> dict[str, Any]:
+def _require_section(
+    raw: dict[str, Any],
+    key: str,
+    allowed_keys: frozenset[str],
+    *,
+    prefix: str = "",
+) -> dict[str, Any]:
     section = raw.get(key)
     if section is None:
         return {}
+    label = f"{prefix}{key}"
     if not isinstance(section, dict):
-        raise ValueError(f"Config section '{key}' must be a JSON object.")
-    _check_unknown_keys(key, section, allowed_keys)
+        raise ValueError(f"Config section '{label}' must be a JSON object.")
+    _check_unknown_keys(label, section, allowed_keys)
     return section
+
+
+def _validate_profile_name(name: Any, *, context: str = "profile") -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Config '{context}' must be a non-empty string.")
+    cleaned = name.strip()
+    if not _PROFILE_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid {context} name '{name}'. Use alphanumeric characters, '-' or '_' starting with a letter or digit."
+        )
+    return cleaned
+
+
+def _parse_profiles_raw(raw: dict[str, Any]) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    raw_active = raw.get("active_profile")
+    active_profile = (
+        _validate_profile_name(raw_active, context="active_profile")
+        if raw_active is not None
+        else None
+    )
+
+    raw_profiles = raw.get("profiles")
+    if raw_profiles is None:
+        return active_profile, {}
+    if not isinstance(raw_profiles, dict):
+        raise ValueError("Config section 'profiles' must be a JSON object.")
+
+    section_schemas = (
+        ("paths", _PATHS_KEYS),
+        ("models", _MODELS_KEYS),
+        ("ingest", _INGEST_KEYS),
+        ("retrieval", _RETRIEVAL_KEYS),
+        ("conversation", _CONVERSATION_KEYS),
+        ("eval", _EVAL_KEYS),
+        ("corrective", _CORRECTIVE_KEYS),
+        ("agent", _AGENT_KEYS),
+    )
+
+    parsed_profiles: dict[str, dict[str, Any]] = {}
+    for key, entry in raw_profiles.items():
+        name = _validate_profile_name(key, context="profiles")
+        if not isinstance(entry, dict):
+            raise ValueError(f"Config section 'profiles.{name}' must be a JSON object.")
+        _check_unknown_keys(f"profiles.{name}", entry, _PROFILE_KEYS)
+        _require_optional_str(f"profiles.{name}", entry, "description", None)
+        for sec_name, allowed in section_schemas:
+            _require_section(entry, sec_name, allowed, prefix=f"profiles.{name}.")
+        parsed_profiles[name] = entry
+
+    return active_profile, parsed_profiles
+
+
+def _read_config_json(path: Path) -> dict[str, Any]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in config file {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Config file {path} must contain a top-level JSON object.")
+    _check_unknown_keys("root", parsed, _TOP_LEVEL_KEYS)
+    return parsed
 
 
 def _require_str(section: str, data: dict[str, Any], key: str, default: str) -> str:
@@ -429,9 +539,27 @@ class CorrectiveConfig:
     max_self_rag_retries: int = DEFAULT_SELF_RAG_MAX_RETRIES
 
 
+@dataclass(frozen=True)
+class AgentConfig:
+    """Agentic RAG multi-source tool-calling and bounded loop defaults."""
+
+    enabled: bool = False
+    max_steps: int = DEFAULT_AGENT_MAX_STEPS
+    sqlite_path: Path | None = None
+    issues_path: Path | None = None
+    max_sql_rows: int = DEFAULT_AGENT_MAX_SQL_ROWS
+    max_issue_results: int = DEFAULT_AGENT_MAX_ISSUE_RESULTS
+    web_search_enabled: bool = True
+    native_tool_calling: bool = True
+
+
 def default_config_dict() -> dict[str, Any]:
     """Return a portable default JSON configuration dictionary."""
+    agent_dict = asdict(AgentConfig())
+    agent_dict["sqlite_path"] = None
+    agent_dict["issues_path"] = None
     return {
+        "active_profile": None,
         "paths": {
             "data_dir": "./data",
             "index_dir": "./index",
@@ -453,6 +581,8 @@ def default_config_dict() -> dict[str, Any]:
         "conversation": asdict(ConversationConfig()),
         "eval": asdict(EvalConfig()),
         "corrective": asdict(CorrectiveConfig()),
+        "agent": agent_dict,
+        "profiles": {},
     }
 
 
@@ -479,7 +609,11 @@ class MemoarConfig:
     conversation: ConversationConfig = field(default_factory=ConversationConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
     corrective: CorrectiveConfig = field(default_factory=CorrectiveConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
     config_path: Path | None = None
+    active_profile: str | None = None
+    available_profiles: tuple[str, ...] = ()
+    profile_description: str | None = None
 
     @property
     def active_llm_model(self) -> str:
@@ -528,8 +662,18 @@ class MemoarConfig:
         """Serialize resolved configuration to a JSON-compatible dictionary."""
         corrective_dict = asdict(self.corrective)
         corrective_dict["web_search_api_key"] = mask_api_key(self.corrective.web_search_api_key)
+        agent_dict = asdict(self.agent)
+        agent_dict["sqlite_path"] = (
+            str(self.agent.sqlite_path) if self.agent.sqlite_path is not None else None
+        )
+        agent_dict["issues_path"] = (
+            str(self.agent.issues_path) if self.agent.issues_path is not None else None
+        )
         return {
             "config_path": str(self.config_path) if self.config_path is not None else None,
+            "active_profile": self.active_profile,
+            "available_profiles": list(self.available_profiles),
+            "profile_description": self.profile_description,
             "paths": {
                 "data_dir": str(self.data_dir),
                 "index_dir": str(self.index_dir),
@@ -551,6 +695,7 @@ class MemoarConfig:
             "conversation": asdict(self.conversation),
             "eval": asdict(self.eval),
             "corrective": corrective_dict,
+            "agent": agent_dict,
         }
 
     @classmethod
@@ -558,6 +703,7 @@ class MemoarConfig:
         cls,
         *,
         config_path: Path | str | None = None,
+        profile: str | None = None,
         data_dir: Path | str | None = None,
         index_dir: Path | str | None = None,
         eval_dir: Path | str | None = None,
@@ -573,27 +719,65 @@ class MemoarConfig:
         api_key: str | None = None,
         api_key_env: str | None = None,
     ) -> MemoarConfig:
-        """Resolve configuration with precedence: explicit arg -> JSON config -> defaults."""
+        """Resolve configuration with precedence: explicit arg -> active profile -> base JSON -> defaults."""
         loaded_path = _discover_config_file(config_path)
         _load_dotenv_if_present(loaded_path)
         raw: dict[str, Any] = {}
         if loaded_path is not None:
-            try:
-                parsed = json.loads(loaded_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSON in config file {loaded_path}: {exc}") from exc
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Config file {loaded_path} must contain a top-level JSON object.")
-            _check_unknown_keys("root", parsed, _TOP_LEVEL_KEYS)
-            raw = parsed
+            raw = _read_config_json(loaded_path)
 
-        paths_sec = _require_section(raw, "paths", _PATHS_KEYS)
-        models_sec = _require_section(raw, "models", _MODELS_KEYS)
-        ingest_sec = _require_section(raw, "ingest", _INGEST_KEYS)
-        retrieval_sec = _require_section(raw, "retrieval", _RETRIEVAL_KEYS)
-        conv_sec = _require_section(raw, "conversation", _CONVERSATION_KEYS)
-        eval_sec = _require_section(raw, "eval", _EVAL_KEYS)
-        corrective_sec = _require_section(raw, "corrective", _CORRECTIVE_KEYS)
+        config_active_profile, profiles_map = _parse_profiles_raw(raw)
+
+        if profile is not None:
+            requested_profile: str | None = _validate_profile_name(profile, context="profile")
+        else:
+            env_profile = os.environ.get("MEMOAR_PROFILE", "").strip()
+            if env_profile:
+                requested_profile = _validate_profile_name(
+                    env_profile, context="MEMOAR_PROFILE"
+                )
+            else:
+                requested_profile = config_active_profile
+
+        if requested_profile is not None:
+            if requested_profile not in profiles_map:
+                if profiles_map:
+                    available = ", ".join(profiles_map.keys())
+                    raise ValueError(
+                        f"Unknown profile '{requested_profile}'. Available profiles: {available}."
+                    )
+                source_label = str(loaded_path) if loaded_path is not None else "configuration"
+                raise ValueError(
+                    f"Unknown profile '{requested_profile}'. No profiles are defined in {source_label}."
+                )
+            profile_entry = profiles_map[requested_profile]
+            profile_description = _require_optional_str(
+                f"profiles.{requested_profile}", profile_entry, "description", None
+            )
+        else:
+            profile_entry = {}
+            profile_description = None
+
+        def _merge_section(section_key: str, allowed_keys: frozenset[str]) -> dict[str, Any]:
+            base_sec = _require_section(raw, section_key, allowed_keys)
+            if not profile_entry:
+                return base_sec
+            override_sec = _require_section(
+                profile_entry,
+                section_key,
+                allowed_keys,
+                prefix=f"profiles.{requested_profile}.",
+            )
+            return {**base_sec, **override_sec}
+
+        paths_sec = _merge_section("paths", _PATHS_KEYS)
+        models_sec = _merge_section("models", _MODELS_KEYS)
+        ingest_sec = _merge_section("ingest", _INGEST_KEYS)
+        retrieval_sec = _merge_section("retrieval", _RETRIEVAL_KEYS)
+        conv_sec = _merge_section("conversation", _CONVERSATION_KEYS)
+        eval_sec = _merge_section("eval", _EVAL_KEYS)
+        corrective_sec = _merge_section("corrective", _CORRECTIVE_KEYS)
+        agent_sec = _merge_section("agent", _AGENT_KEYS)
 
         repo_root = detect_repo_root()
         user_root = default_user_data_root()
@@ -791,6 +975,37 @@ class MemoarConfig:
             ),
         )
 
+        raw_sqlite_path = _require_optional_str("agent", agent_sec, "sqlite_path", None)
+        raw_issues_path = _require_optional_str("agent", agent_sec, "issues_path", None)
+        agent_cfg = AgentConfig(
+            enabled=_require_bool("agent", agent_sec, "enabled", False),
+            max_steps=_require_int(
+                "agent", agent_sec, "max_steps", DEFAULT_AGENT_MAX_STEPS, minimum=1
+            ),
+            sqlite_path=(
+                _resolve_path_value(raw_sqlite_path, base_dir)
+                if raw_sqlite_path is not None
+                else None
+            ),
+            issues_path=(
+                _resolve_path_value(raw_issues_path, base_dir)
+                if raw_issues_path is not None
+                else None
+            ),
+            max_sql_rows=_require_int(
+                "agent", agent_sec, "max_sql_rows", DEFAULT_AGENT_MAX_SQL_ROWS, minimum=1
+            ),
+            max_issue_results=_require_int(
+                "agent",
+                agent_sec,
+                "max_issue_results",
+                DEFAULT_AGENT_MAX_ISSUE_RESULTS,
+                minimum=1,
+            ),
+            web_search_enabled=_require_bool("agent", agent_sec, "web_search_enabled", True),
+            native_tool_calling=_require_bool("agent", agent_sec, "native_tool_calling", True),
+        )
+
         resolved_embedding = (
             embedding_model
             or _require_str("models", models_sec, "embedding", DEFAULT_EMBEDDING_MODEL)
@@ -856,5 +1071,89 @@ class MemoarConfig:
             conversation=conversation_cfg,
             eval=eval_cfg,
             corrective=corrective_cfg,
+            agent=agent_cfg,
             config_path=loaded_path,
+            active_profile=requested_profile,
+            available_profiles=tuple(profiles_map.keys()),
+            profile_description=profile_description,
         )
+
+
+def list_profiles(
+    config_path: Path | str | None = None,
+    *,
+    profile: str | None = None,
+) -> dict[str, Any]:
+    """Return profile metadata and resolved paths/features for all profiles in config."""
+    loaded_path = _discover_config_file(config_path)
+    _load_dotenv_if_present(loaded_path)
+    raw = _read_config_json(loaded_path) if loaded_path is not None else {}
+    config_active_profile, profiles_map = _parse_profiles_raw(raw)
+
+    effective_cfg = MemoarConfig.resolve(config_path=loaded_path, profile=profile)
+    entries: list[dict[str, Any]] = []
+    for name in profiles_map:
+        resolved = MemoarConfig.resolve(config_path=loaded_path, profile=name)
+        entries.append(
+            {
+                "name": name,
+                "active": name == effective_cfg.active_profile,
+                "default": name == config_active_profile,
+                "description": resolved.profile_description,
+                "data_dir": str(resolved.data_dir),
+                "index_dir": str(resolved.index_dir),
+                "strategy": resolved.strategy,
+                "transform": resolved.transform,
+                "llm_provider": resolved.llm_provider,
+                "llm_model": resolved.active_llm_model,
+                "features": {
+                    "hierarchical": resolved.ingest.hierarchical,
+                    "self_query": resolved.retrieval.self_query,
+                    "corrective": resolved.corrective.enabled,
+                    "agent": resolved.agent.enabled,
+                },
+            }
+        )
+
+    return {
+        "config_path": str(loaded_path) if loaded_path is not None else None,
+        "active_profile": effective_cfg.active_profile,
+        "default_profile": config_active_profile,
+        "profiles": entries,
+    }
+
+
+def set_active_profile(
+    profile: str | None,
+    *,
+    config_path: Path | str | None = None,
+) -> Path:
+    """Persist active_profile in the discovered or specified Memoar JSON config file."""
+    loaded_path = _discover_config_file(config_path)
+    if loaded_path is None:
+        raise FileNotFoundError(
+            "No Memoar config file found to update. Run 'memoar config init' first."
+        )
+    raw = _read_config_json(loaded_path)
+    _, profiles_map = _parse_profiles_raw(raw)
+
+    if profile is not None:
+        target = _validate_profile_name(profile, context="profile")
+        if target not in profiles_map:
+            if profiles_map:
+                available = ", ".join(profiles_map.keys())
+                raise ValueError(
+                    f"Unknown profile '{target}'. Available profiles: {available}."
+                )
+            raise ValueError(
+                f"Unknown profile '{target}'. No profiles are defined in {loaded_path}."
+            )
+    else:
+        target = None
+
+    updated: dict[str, Any] = {"active_profile": target}
+    for key, value in raw.items():
+        if key != "active_profile":
+            updated[key] = value
+    loaded_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    return loaded_path

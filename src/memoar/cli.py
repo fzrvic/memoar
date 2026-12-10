@@ -8,8 +8,9 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from memoar.config import MemoarConfig, default_config_dict
+from memoar.config import MemoarConfig, default_config_dict, list_profiles, set_active_profile
 from memoar.core.compare import (
+    format_agentic_comparison_report,
     format_comparison_report,
     format_conversational_comparison_report,
     format_corrective_comparison_report,
@@ -17,6 +18,7 @@ from memoar.core.compare import (
     format_hybrid_comparison_report,
     format_self_query_comparison_report,
     format_transform_comparison_report,
+    run_agentic_comparison,
     run_comparison,
     run_conversational_comparison,
     run_corrective_comparison,
@@ -46,6 +48,46 @@ def _cmd_config_init(args: argparse.Namespace, _cfg: MemoarConfig | None) -> Non
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(default_config_dict(), indent=2) + "\n", encoding="utf-8")
     print(f"Wrote default Memoar config to {output}")
+
+
+def _cmd_config_profiles(args: argparse.Namespace, _cfg: MemoarConfig | None) -> None:
+    summary = list_profiles(config_path=args.config, profile=args.profile)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return
+
+    cfg_label = summary["config_path"] or "(built-in defaults)"
+    print(f"Config: {cfg_label}")
+    print(f"Active profile: {summary['active_profile'] or '(none)'}")
+    profiles = summary["profiles"]
+    if not profiles:
+        print("No profiles defined.")
+        return
+
+    for entry in profiles:
+        marker = "*" if entry["active"] else " "
+        flags = [k for k, enabled in entry["features"].items() if enabled]
+        if entry["transform"] != "none":
+            flags.append(f"transform={entry['transform']}")
+        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        desc = f" — {entry['description']}" if entry["description"] else ""
+        print(f" {marker} {entry['name']}{flag_str}{desc}")
+        print(f"     data_dir={entry['data_dir']} | index_dir={entry['index_dir']}")
+
+
+def _cmd_config_use(args: argparse.Namespace, _cfg: MemoarConfig | None) -> None:
+    if args.clear:
+        target = None
+    elif args.profile_name:
+        target = args.profile_name
+    else:
+        raise ValueError("Specify a profile name or pass --clear.")
+
+    updated_path = set_active_profile(target, config_path=args.config)
+    if target is None:
+        print(f"Cleared active_profile in {updated_path}")
+    else:
+        print(f"Activated profile '{target}' in {updated_path}")
 
 
 def _cmd_ingest(_args: argparse.Namespace, cfg: MemoarConfig) -> None:
@@ -88,6 +130,7 @@ def _print_query_turn(
         else cfg.retrieval.expand_parents
     )
     crag = args.crag if args.crag is not None else cfg.corrective.enabled
+    agent = args.agent if args.agent is not None else cfg.agent.enabled
     llm_config = cfg.to_llm_config(
         provider=(args.llm if args.llm in ("ollama", "openai") else None)
     )
@@ -113,6 +156,9 @@ def _print_query_turn(
         web_search=args.web_search,
         self_rag=args.self_rag,
         corrective_config=cfg.corrective,
+        agent=agent,
+        max_steps=args.max_steps,
+        agent_config=cfg.agent,
     )
     print(
         format_query_result(
@@ -291,6 +337,30 @@ def _cmd_compare_corrective(args: argparse.Namespace, cfg: MemoarConfig) -> None
     print(format_corrective_comparison_report(report))
 
 
+def _cmd_compare_agentic(args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    web_search = (
+        args.web_search
+        if args.web_search is not None
+        else cfg.agent.web_search_enabled
+    )
+    report = run_agentic_comparison(
+        index_dir=cfg.index_dir,
+        sqlite_path=cfg.agent.sqlite_path,
+        issues_path=cfg.agent.issues_path,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
+        max_steps=args.max_steps if args.max_steps is not None else cfg.agent.max_steps,
+        web_search=web_search,
+        agent_config=cfg.agent,
+        corrective_config=cfg.corrective,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
+    )
+    print(format_agentic_comparison_report(report))
+
+
 def _cmd_eval(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
@@ -339,11 +409,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to a Memoar JSON config file (defaults to MEMOAR_CONFIG / memoar.json / ~/.config/memoar/config.json).",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Named profile from memoar.json to activate (overrides MEMOAR_PROFILE and active_profile).",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     config_parser = subparsers.add_parser(
         "config",
-        help="Inspect or initialize the Memoar JSON configuration file.",
+        help="Inspect, initialize, or switch profiles in the Memoar JSON configuration file.",
     )
     config_sub = config_parser.add_subparsers(dest="config_command", required=True)
     config_show = config_sub.add_parser("show", help="Print the resolved configuration as JSON.")
@@ -362,6 +438,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite the destination file if it already exists.",
     )
     config_init.set_defaults(handler=_cmd_config_init, needs_config=False)
+
+    config_profiles = config_sub.add_parser(
+        "profiles",
+        help="List named profiles defined in the Memoar JSON config.",
+    )
+    config_profiles.add_argument(
+        "--json",
+        action="store_true",
+        help="Output profile list as JSON.",
+    )
+    config_profiles.set_defaults(handler=_cmd_config_profiles, needs_config=False)
+
+    config_use = config_sub.add_parser(
+        "use",
+        help="Set the persistent active_profile in memoar.json.",
+    )
+    config_use.add_argument(
+        "profile_name",
+        nargs="?",
+        default=None,
+        help="Profile name to activate.",
+    )
+    config_use.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear active_profile (set to null) and revert to top-level base config.",
+    )
+    config_use.set_defaults(handler=_cmd_config_use, needs_config=False)
 
     ingest_parser = subparsers.add_parser(
         "ingest",
@@ -478,6 +582,25 @@ def build_parser() -> argparse.ArgumentParser:
         dest="self_rag",
         action="store_false",
         help="Skip Self-RAG post-generation grounding check during CRAG.",
+    )
+    query_parser.add_argument(
+        "--agent",
+        dest="agent",
+        action="store_true",
+        default=None,
+        help="Enable Agentic RAG multi-source tool-calling loop (vector, SQLite, JSON issues, web).",
+    )
+    query_parser.add_argument(
+        "--no-agent",
+        dest="agent",
+        action="store_false",
+        help="Disable Agentic RAG even if enabled in config.",
+    )
+    query_parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum reasoning/tool-call steps for Agentic RAG (defaults to config agent.max_steps).",
     )
     query_parser.set_defaults(handler=_cmd_query, needs_config=True)
 
@@ -603,6 +726,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_crag_parser.set_defaults(handler=_cmd_compare_corrective, needs_config=True)
 
+    compare_agent_parser = subparsers.add_parser(
+        "compare_agentic",
+        aliases=["compare-agentic"],
+        help="Compare single-source hybrid-rerank vs. Multi-Source Agentic RAG.",
+    )
+    compare_agent_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
+    )
+    compare_agent_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Number of top chunks to retrieve per vector_search call.",
+    )
+    compare_agent_parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Maximum reasoning/tool-call steps for Agentic RAG.",
+    )
+    compare_agent_parser.add_argument(
+        "--no-web-search",
+        dest="web_search",
+        action="store_false",
+        default=None,
+        help="Disable web search tool during comparison.",
+    )
+    compare_agent_parser.set_defaults(handler=_cmd_compare_agentic, needs_config=True)
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="Evaluate Memoar RAG on a standardized HuggingFace RAGBench slice.",
@@ -679,7 +834,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         cfg = (
-            MemoarConfig.resolve(config_path=args.config)
+            MemoarConfig.resolve(config_path=args.config, profile=args.profile)
             if getattr(args, "needs_config", True)
             else None
         )

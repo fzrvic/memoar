@@ -13,9 +13,21 @@ from memoar.cli import build_parser, main
 def test_cli_parser_supports_streamlined_subcommands_and_config_flag() -> None:
     parser = build_parser()
 
-    args_ingest = parser.parse_args(["--config", "custom.json", "ingest"])
+    args_ingest = parser.parse_args(["--config", "custom.json", "--profile", "tech", "ingest"])
     assert args_ingest.config == Path("custom.json")
+    assert args_ingest.profile == "tech"
     assert args_ingest.command == "ingest"
+
+    args_profiles = parser.parse_args(["config", "profiles", "--json"])
+    assert args_profiles.command == "config"
+    assert args_profiles.config_command == "profiles"
+    assert args_profiles.json is True
+
+    args_use = parser.parse_args(["config", "use", "project"])
+    assert args_use.command == "config"
+    assert args_use.config_command == "use"
+    assert args_use.profile_name == "project"
+    assert args_use.clear is False
 
     args_query = parser.parse_args(
         [
@@ -102,6 +114,22 @@ def test_cli_parser_supports_streamlined_subcommands_and_config_flag() -> None:
     assert args_cmp_crag.top_k == 3
     assert args_cmp_crag.web_search is False
 
+    args_agent = parser.parse_args(
+        ["query", "status?", "--agent", "--max-steps", "4", "--no-web-search"]
+    )
+    assert args_agent.agent is True
+    assert args_agent.max_steps == 4
+    assert args_agent.web_search is False
+
+    args_cmp_agent = parser.parse_args(
+        ["compare-agentic", "--strategy", "bm25", "--top-k", "2", "--max-steps", "3", "--no-web-search"]
+    )
+    assert args_cmp_agent.command == "compare-agentic"
+    assert args_cmp_agent.strategy == "bm25"
+    assert args_cmp_agent.top_k == 2
+    assert args_cmp_agent.max_steps == 3
+    assert args_cmp_agent.web_search is False
+
 
 def test_cli_rejects_removed_static_flags() -> None:
     parser = build_parser()
@@ -131,6 +159,55 @@ def test_cli_config_init_and_show(tmp_path: Path, capsys) -> None:
     shown = json.loads(capsys.readouterr().out)
     assert shown["config_path"] == str(cfg_path.resolve())
     assert shown["paths"]["data_dir"] == str((tmp_path / "data").resolve())
+
+
+def test_cli_config_profiles_use_and_profile_override(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.delenv("MEMOAR_PROFILE", raising=False)
+    cfg_path = tmp_path / "memoar.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "active_profile": "runbooks",
+                "profiles": {
+                    "runbooks": {
+                        "description": "Default runbooks",
+                        "paths": {"data_dir": "./data", "index_dir": "./index"},
+                    },
+                    "tech": {
+                        "description": "Tech CRAG",
+                        "paths": {"data_dir": "./tech_docs", "index_dir": "./index_tech"},
+                        "corrective": {"enabled": True},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    main(["--config", str(cfg_path), "config", "profiles", "--json"])
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["active_profile"] == "runbooks"
+    assert len(listed["profiles"]) == 2
+
+    main(["--config", str(cfg_path), "config", "use", "tech"])
+    use_out = capsys.readouterr().out
+    assert "Activated profile 'tech'" in use_out
+
+    main(["--config", str(cfg_path), "config", "show"])
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["active_profile"] == "tech"
+    assert shown["paths"]["data_dir"] == str((tmp_path / "tech_docs").resolve())
+    assert shown["corrective"]["enabled"] is True
+
+    main(["--config", str(cfg_path), "--profile", "runbooks", "config", "show"])
+    overridden = json.loads(capsys.readouterr().out)
+    assert overridden["active_profile"] == "runbooks"
+    assert overridden["paths"]["data_dir"] == str((tmp_path / "data").resolve())
+
+    with pytest.raises(SystemExit):
+        main(["--config", str(cfg_path), "--profile", "nonexistent", "config", "show"])
 
 
 def test_core_modules_have_no_stdout_prints_or_sys_exit() -> None:

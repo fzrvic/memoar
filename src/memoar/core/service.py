@@ -9,7 +9,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from memoar.config import MemoarConfig
+from memoar.config import MemoarConfig, list_profiles
+from memoar.core.agent import extract_db_citations, extract_issue_citations
 from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import SUPPORTED_DOC_EXTENSIONS, extract_pdf_text
 from memoar.core.conversation import SessionStore
@@ -107,6 +108,8 @@ class MemoarService:
         crag: bool | None = None,
         web_search: bool | None = None,
         self_rag: bool | None = None,
+        agent: bool | None = None,
+        max_steps: int | None = None,
     ) -> dict[str, Any]:
         """Retrieve ranked chunks from the local knowledge base without calling an LLM."""
         if not query.strip():
@@ -135,6 +138,7 @@ class MemoarService:
             else self.config.retrieval.expand_parents
         )
         active_crag = crag if crag is not None else self.config.corrective.enabled
+        active_agent = agent if agent is not None else self.config.agent.enabled
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
         active_llm_config = self.config.to_llm_config()
@@ -238,6 +242,8 @@ class MemoarService:
         crag: bool | None = None,
         web_search: bool | None = None,
         self_rag: bool | None = None,
+        agent: bool | None = None,
+        max_steps: int | None = None,
     ) -> dict[str, Any]:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
@@ -276,6 +282,7 @@ class MemoarService:
             else self.config.retrieval.expand_parents
         )
         active_crag = crag if crag is not None else self.config.corrective.enabled
+        active_agent = agent if agent is not None else self.config.agent.enabled
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         memory = self._sessions.get_or_create(session_id) if session_id is not None else None
         history = memory.turns if memory is not None else None
@@ -303,6 +310,9 @@ class MemoarService:
             web_search=web_search,
             self_rag=self_rag,
             corrective_config=self.config.corrective,
+            agent=active_agent,
+            max_steps=max_steps,
+            agent_config=self.config.agent,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
@@ -310,6 +320,8 @@ class MemoarService:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         citations = extract_citations(result.llm_answer) if result.llm_answer else []
         web_citations = extract_web_citations(result.llm_answer) if result.llm_answer else []
+        issue_citations = extract_issue_citations(result.llm_answer) if result.llm_answer else []
+        db_citations = extract_db_citations(result.llm_answer) if result.llm_answer else []
         if memory is not None and result.llm_answer is not None:
             memory.append(
                 question,
@@ -338,7 +350,10 @@ class MemoarService:
             "ollama_error": result.ollama_error,
             "citations": citations,
             "web_citations": web_citations,
+            "issue_citations": issue_citations,
+            "db_citations": db_citations,
             "crag": result.corrective_trace.to_dict() if result.corrective_trace is not None else None,
+            "agent": result.agent_trace.to_dict() if result.agent_trace is not None else None,
             "latency_ms": latency_ms,
             "retrieved": [
                 {
@@ -517,6 +532,9 @@ class MemoarService:
 
         return {
             "config_path": str(self.config.config_path) if self.config.config_path is not None else None,
+            "active_profile": self.config.active_profile,
+            "available_profiles": list(self.config.available_profiles),
+            "profile_description": self.config.profile_description,
             "indexed": mtime is not None,
             "index_mode": index_mode,
             "num_parents": num_parents,
@@ -537,5 +555,86 @@ class MemoarService:
             "num_files": num_files,
             "num_chunks": num_chunks,
             "metadata_schema": metadata_schema,
+            "agent_sources": {
+                "enabled": self.config.agent.enabled,
+                "sqlite_path": str(self.config.agent.sqlite_path) if self.config.agent.sqlite_path else None,
+                "sqlite_ready": bool(self.config.agent.sqlite_path and self.config.agent.sqlite_path.is_file()),
+                "issues_path": str(self.config.agent.issues_path) if self.config.agent.issues_path else None,
+                "issues_ready": bool(self.config.agent.issues_path and self.config.agent.issues_path.is_file()),
+            },
             "last_modified": last_modified,
         }
+
+
+class MemoarProfilePool:
+    """Manages per-profile MemoarService instances while sharing heavy model caches."""
+
+    def __init__(self, base_config: MemoarConfig | None = None) -> None:
+        self.base_config = base_config or MemoarConfig.resolve()
+        self._active_profile: str | None = self.base_config.active_profile
+        self._services: dict[str | None, MemoarService] = {
+            self._active_profile: MemoarService(self.base_config)
+        }
+
+    @property
+    def active_profile(self) -> str | None:
+        """Return the currently active profile name for this pool."""
+        return self._active_profile
+
+    @property
+    def active_service(self) -> MemoarService:
+        """Return the MemoarService for the currently active profile."""
+        return self._services[self._active_profile]
+
+    def _share_models(self, service: MemoarService) -> None:
+        for existing in self._services.values():
+            if (
+                service._embedder is None
+                and existing._embedder is not None
+                and existing._embedder.model_name == service.config.embedding_model
+            ):
+                service._embedder = existing._embedder
+            if (
+                service._reranker is None
+                and existing._reranker is not None
+                and existing._reranker.model_name == service.config.reranker_model
+            ):
+                service._reranker = existing._reranker
+
+    def get_service(self, profile: str | None = None) -> MemoarService:
+        """Return a cached MemoarService for profile (or active_service when None)."""
+        if profile is None:
+            return self.active_service
+
+        cfg = MemoarConfig.resolve(
+            config_path=self.base_config.config_path,
+            profile=profile,
+        )
+        key = cfg.active_profile
+        if key not in self._services:
+            svc = MemoarService(cfg)
+            self._share_models(svc)
+            self._services[key] = svc
+        return self._services[key]
+
+    def use_profile(self, profile: str | None) -> MemoarService:
+        """Switch the active profile in memory and return its MemoarService."""
+        if profile is None:
+            if None not in self._services:
+                cfg = MemoarConfig.resolve(config_path=self.base_config.config_path)
+                svc = MemoarService(cfg)
+                self._share_models(svc)
+                self._services[None] = svc
+            self._active_profile = None
+            return self._services[None]
+
+        svc = self.get_service(profile)
+        self._active_profile = svc.config.active_profile
+        return svc
+
+    def list_profiles(self) -> dict[str, Any]:
+        """Return all available profiles and which one is currently active."""
+        return list_profiles(
+            config_path=self.base_config.config_path,
+            profile=self._active_profile,
+        )

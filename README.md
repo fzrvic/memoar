@@ -1,6 +1,6 @@
 # Memoar — Local Progressive RAG Lab
 
-A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG** + **#4 Query-Transformation RAG** + **#5 Metadata-Filtered / Self-Query RAG**), running **100% locally with zero API keys** and managed as a `uv` Python package.
+A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Learning_Roadmap.md) (**#1 Naive RAG** + **#2 Hybrid Search & Reranking** + **#3 Conversational RAG** + **#4 Query-Transformation RAG** + **#5 Metadata-Filtered / Self-Query RAG** + **#6 Hierarchical / Contextual RAG**), running **100% locally with zero API keys** and managed as a `uv` Python package.
 
 ## Concept Map
 
@@ -18,9 +18,10 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 | Conversation Memory & Rewriter | [`src/memoar/core/conversation.py`](src/memoar/core/conversation.py) | Dual-bounded sliding window (`max_turns`, `max_chars`), `SessionStore`, and `phi4-mini` standalone query rewriting |
 | Query Transformations | [`src/memoar/core/query_transform.py`](src/memoar/core/query_transform.py) | Pre-retrieval Multi-Query expansion (RRF), **HyDE** (Hypothetical Document Embeddings), Decomposition, and `auto` routing |
 | Metadata & Self-Query Filtering | [`src/memoar/core/metadata.py`](src/memoar/core/metadata.py) | YAML frontmatter parsing, schema inference, Filter AST (`--filter`), and `phi4-mini` JSON self-query (`--self-query`) |
-| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, `compare_conversational`, `compare_transforms`, and `compare_self_query` |
+| Hierarchical & Contextual RAG | [`src/memoar/core/hierarchical.py`](src/memoar/core/hierarchical.py) | Heading-aware parent–child chunking (`--hierarchical`), contextual prefixes (`--contextualize`), and small-to-big parent expansion |
+| Diagnostic Comparisons | [`src/memoar/core/compare.py`](src/memoar/core/compare.py) | `compare_tfidf`, `compare_hybrid`, `compare_conversational`, `compare_transforms`, `compare_self_query`, and `compare_hierarchical` |
 | Standardized Benchmark Eval | [`src/memoar/core/eval.py`](src/memoar/core/eval.py) | Pulls a cached RAGBench slice and scores retrieval + `phi4-mini` LLM-as-a-judge |
-| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_tfidf`, `memoar compare_hybrid`, `memoar compare_conversational`, `memoar compare_transforms`, `memoar compare_self_query`, `memoar eval`, and `memoar mcp` |
+| Thin CLI Dispatcher | [`src/memoar/cli.py`](src/memoar/cli.py) | Exposes `memoar ingest`, `memoar query`, `memoar compare_*`, `memoar eval`, and `memoar mcp` |
 | Local MCP Stdio Server | [`src/memoar/mcp_server.py`](src/memoar/mcp_server.py) | Exposes `memoar-mcp` (`memoar_search`, `memoar_ask`, `memoar_session`, `memoar_ingest`, `memoar_list_sources`, `memoar_read_document`) |
 
 ## Architecture Docs
@@ -31,6 +32,7 @@ A minimal, framework-free progression through [`RAG_Learning_Roadmap.md`](RAG_Le
 - [04 — Query-Transformation RAG Architecture (*Research Paper Explorer*)](docs/04-query-transformation-rag.md)
 - [05 — Metadata-Filtered / Self-Query RAG Architecture (*Recipe & Expense Assistants*)](docs/05-metadata-filtered-self-query-rag.md)
 - [05 — Implementation Plan](docs/05-metadata-filtered-self-query-rag-plan.md)
+- [06 — Hierarchical / Contextual RAG Architecture (*Long Policy / Handbook Assistant*)](docs/06-hierarchical-contextual-rag.md)
 - [Query Transformation Guide (Multi-Query, HyDE, Decomposition & Auto)](docs/query-transformation-guide.md)
 - [Query Rewriting & Structured Prompting Guide](docs/query-rewriting-prompt-guide.md)
 - [Evaluation Metrics Guide](docs/evaluation-metrics.md)
@@ -93,9 +95,10 @@ uv run memoar compare_hybrid
 uv run memoar compare_conversational
 uv run memoar compare_transforms --index-dir index_papers
 uv run memoar compare_self_query --index-dir index_expenses
+uv run memoar compare_hierarchical --index-dir index_handbook
 ```
 
-*(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, and `compare-self-query` are also supported.)*
+*(Aliases `compare-tfidf`, `compare-hybrid`, `compare-conversational`, `compare-transforms`, `compare-self-query`, and `compare-hierarchical` are also supported.)*
 
 ### 4. Run Standardized Benchmark Evaluation (RAGBench TechQA)
 

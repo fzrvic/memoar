@@ -12,11 +12,13 @@ from memoar.config import MemoarConfig
 from memoar.core.compare import (
     format_comparison_report,
     format_conversational_comparison_report,
+    format_hierarchical_comparison_report,
     format_hybrid_comparison_report,
     format_self_query_comparison_report,
     format_transform_comparison_report,
     run_comparison,
     run_conversational_comparison,
+    run_hierarchical_comparison,
     run_hybrid_comparison,
     run_self_query_comparison,
     run_transform_comparison,
@@ -30,6 +32,7 @@ from memoar.core.eval import (
     run_eval,
 )
 from memoar.core.generation import extract_citations, format_query_result
+from memoar.core.hierarchical import CONTEXTUALIZE_MODES
 from memoar.core.ingest import format_ingest_result, run_ingest
 from memoar.core.query_transform import QUERY_TRANSFORMS
 from memoar.core.retrieval import RETRIEVAL_STRATEGIES, QueryService
@@ -42,6 +45,14 @@ def _cmd_ingest(args: argparse.Namespace) -> None:
         chunk_size=args.chunk_size,
         overlap=args.overlap,
         model=args.model,
+        hierarchical=args.hierarchical,
+        parent_size=args.parent_size,
+        parent_overlap=args.parent_overlap,
+        child_size=args.child_size,
+        child_overlap=args.child_overlap,
+        contextualize=args.contextualize,
+        ollama_model=args.ollama_model,
+        ollama_url=args.ollama_url,
     )
     print(format_ingest_result(result))
 
@@ -70,6 +81,7 @@ def _print_query_turn(
         self_query=args.self_query,
         metadata_filter=args.metadata_filter,
         reference_date=date.fromisoformat(args.reference_date) if args.reference_date else None,
+        expand_parents=args.expand_parents,
     )
     print(
         format_query_result(
@@ -203,6 +215,16 @@ def _cmd_compare_self_query(args: argparse.Namespace) -> None:
     print(format_self_query_comparison_report(report))
 
 
+def _cmd_compare_hierarchical(args: argparse.Namespace) -> None:
+    report = run_hierarchical_comparison(
+        index_dir=args.index_dir,
+        strategy=args.strategy,
+        top_k=args.top_k,
+        candidate_k=args.candidate_k,
+    )
+    print(format_hierarchical_comparison_report(report))
+
+
 def _cmd_eval(args: argparse.Namespace) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
@@ -285,6 +307,53 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         type=str,
         default=cfg.embedding_model,
         help=f"SentenceTransformer model name (default: {cfg.embedding_model}).",
+    )
+    ingest_parser.add_argument(
+        "--hierarchical",
+        action="store_true",
+        help="Enable heading-aware parent-child chunking with contextualized child chunks.",
+    )
+    ingest_parser.add_argument(
+        "--parent-size",
+        type=int,
+        default=1600,
+        help="Maximum characters per parent section in hierarchical mode (default: 1600).",
+    )
+    ingest_parser.add_argument(
+        "--parent-overlap",
+        type=int,
+        default=160,
+        help="Character overlap when splitting oversized parent sections (default: 160).",
+    )
+    ingest_parser.add_argument(
+        "--child-size",
+        type=int,
+        default=280,
+        help="Maximum characters per child chunk in hierarchical mode (default: 280).",
+    )
+    ingest_parser.add_argument(
+        "--child-overlap",
+        type=int,
+        default=50,
+        help="Character overlap between child chunks in hierarchical mode (default: 50).",
+    )
+    ingest_parser.add_argument(
+        "--contextualize",
+        choices=CONTEXTUALIZE_MODES,
+        default="structural",
+        help="Context prefix mode for hierarchical child chunks (default: structural).",
+    )
+    ingest_parser.add_argument(
+        "--ollama-model",
+        type=str,
+        default=cfg.ollama_model,
+        help=f"Local Ollama model name for --contextualize llm (default: {cfg.ollama_model}).",
+    )
+    ingest_parser.add_argument(
+        "--ollama-url",
+        type=str,
+        default=cfg.ollama_url,
+        help="Ollama generate endpoint URL.",
     )
     ingest_parser.set_defaults(handler=_cmd_ingest)
 
@@ -390,6 +459,19 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Reference ISO date (YYYY-MM-DD) for relative date filters in --self-query.",
+    )
+    query_parser.add_argument(
+        "--expand-parents",
+        dest="expand_parents",
+        action="store_true",
+        default=None,
+        help="Expand retrieved child chunks to parent sections (auto-enabled on hierarchical indexes).",
+    )
+    query_parser.add_argument(
+        "--no-expand-parents",
+        dest="expand_parents",
+        action="store_false",
+        help="Return raw child chunks instead of expanding to parent sections.",
     )
     query_parser.set_defaults(handler=_cmd_query)
 
@@ -565,6 +647,37 @@ def build_parser(config: MemoarConfig | None = None) -> argparse.ArgumentParser:
         help="Ollama generate endpoint URL.",
     )
     compare_sq_parser.set_defaults(handler=_cmd_compare_self_query)
+
+    compare_hier_parser = subparsers.add_parser(
+        "compare_hierarchical",
+        aliases=["compare-hierarchical"],
+        help="Compare child-only vs. small-to-big parent-expanded retrieval on a hierarchical index.",
+    )
+    compare_hier_parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=cfg.index_dir,
+        help="Directory containing hierarchical chunks.json and embeddings.npy.",
+    )
+    compare_hier_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=cfg.strategy,
+        help=f"Retrieval strategy (default: {cfg.strategy}).",
+    )
+    compare_hier_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=3,
+        help="Number of top chunks/sections to retrieve per query (default: 3).",
+    )
+    compare_hier_parser.add_argument(
+        "--candidate-k",
+        type=int,
+        default=20,
+        help="Candidate pool size for RRF fusion and reranking (default: 20).",
+    )
+    compare_hier_parser.set_defaults(handler=_cmd_compare_hierarchical)
 
     eval_parser = subparsers.add_parser(
         "eval",

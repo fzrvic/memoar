@@ -83,6 +83,21 @@ def test_cli_parser_supports_all_existing_and_mcp_subcommands() -> None:
     assert args_cmp_sq.top_k == 3
     assert args_cmp_sq.reference_date == "2026-12-09"
 
+    args_hier_ingest = parser.parse_args(
+        ["ingest", "--hierarchical", "--parent-size", "1200", "--child-size", "240", "--contextualize", "none"]
+    )
+    assert args_hier_ingest.hierarchical is True
+    assert args_hier_ingest.parent_size == 1200
+    assert args_hier_ingest.child_size == 240
+    assert args_hier_ingest.contextualize == "none"
+
+    args_no_expand = parser.parse_args(["query", "stipend", "--no-expand-parents"])
+    assert args_no_expand.expand_parents is False
+
+    args_cmp_hier = parser.parse_args(["compare-hierarchical", "--top-k", "3"])
+    assert args_cmp_hier.command == "compare-hierarchical"
+    assert args_cmp_hier.top_k == 3
+
 
 def test_core_modules_have_no_stdout_prints_or_sys_exit() -> None:
     core_dir = Path(__file__).resolve().parents[1] / "src" / "memoar" / "core"

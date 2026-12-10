@@ -68,6 +68,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         self_query: bool = False,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
+        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.search(
@@ -80,6 +81,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 self_query=self_query,
                 metadata_filter=metadata_filter,
                 reference_date=reference_date,
+                expand_parents=expand_parents,
             )
         )
 
@@ -104,6 +106,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         self_query: bool = False,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
+        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ask(
@@ -119,6 +122,7 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 self_query=self_query,
                 metadata_filter=metadata_filter,
                 reference_date=reference_date,
+                expand_parents=expand_parents,
             )
         )
 
@@ -161,12 +165,16 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         chunk_size: int = 400,
         overlap: int = 80,
         data_dir: str | None = None,
+        hierarchical: bool = False,
+        contextualize: str = "structural",
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ingest(
                 chunk_size=chunk_size,
                 overlap=overlap,
                 data_dir=data_dir,
+                hierarchical=hierarchical,
+                contextualize=contextualize,
             )
         )
 

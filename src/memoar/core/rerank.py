@@ -46,7 +46,7 @@ class CrossEncoderReranker:
         if not candidates:
             return []
 
-        pairs = [(query, chunk.text) for chunk in candidates]
+        pairs = [(query, chunk.index_text) for chunk in candidates]
         raw_scores = self.model.predict(pairs, show_progress_bar=False)
         scored = [
             (chunk, float(score)) for chunk, score in zip(candidates, raw_scores)

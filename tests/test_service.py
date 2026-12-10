@@ -1,0 +1,186 @@
+"""Unit tests for MemoarService lifecycle, validation, caching, and unindexed fallbacks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from memoar.config import MemoarConfig
+from memoar.core.chunking import Chunk
+from memoar.core.service import MemoarService
+from memoar.core.store import save_index
+
+
+def test_memoar_service_unindexed_list_sources_and_index_status(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    index_dir = tmp_path / "index"
+    cfg = MemoarConfig.resolve(
+        data_dir=data_dir,
+        index_dir=index_dir,
+        eval_dir=tmp_path / "eval",
+        embedding_model="fake-embed",
+    )
+    service = MemoarService(cfg)
+
+    # Missing data_dir -> empty sources list
+    unindexed_missing = service.list_sources()
+    assert unindexed_missing["indexed"] is False
+    assert unindexed_missing["total_files"] == 0
+    assert unindexed_missing["sources"] == []
+
+    # Existing data_dir with .md and ignored .txt file
+    data_dir.mkdir()
+    (data_dir / "note.md").write_text("# Note\nHello", encoding="utf-8")
+    (data_dir / "ignore.txt").write_text("ignored", encoding="utf-8")
+
+    unindexed = service.list_sources()
+    assert unindexed["indexed"] is False
+    assert unindexed["total_files"] == 1
+    assert unindexed["total_chunks"] == 0
+    assert unindexed["sources"] == [{"source": "note.md", "chunk_count": 0}]
+
+    status = service.index_status()
+    assert status["indexed"] is False
+    assert status["last_modified"] is None
+    assert status["num_files"] == 0
+    assert status["embedding_model"] == "fake-embed"
+
+
+def test_memoar_service_search_validation_bm25_and_zero_filter_match(
+    monkeypatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    index_dir = tmp_path / "index"
+    data_dir.mkdir()
+
+    chunks = [
+        Chunk(
+            "runbook.md::0",
+            "runbook.md",
+            "ERR_UPSTREAM_5024 idempotency key retry",
+            0,
+            40,
+            metadata={"category": "ops", "date": "2026-11-10"},
+        )
+    ]
+    save_index(
+        index_dir,
+        model="fake-embed",
+        chunk_size=400,
+        overlap=80,
+        chunks=chunks,
+        embeddings=np.ones((1, 4), dtype=np.float32),
+        metadata_schema={"category": {"type": "string", "values": ["ops"]}},
+    )
+
+    cfg = MemoarConfig.resolve(
+        data_dir=data_dir,
+        index_dir=index_dir,
+        eval_dir=tmp_path / "eval",
+        strategy="bm25",
+    )
+    service = MemoarService(cfg)
+
+    # Ensure bm25 never initializes LocalEmbedder
+    monkeypatch.setattr(
+        "memoar.core.service.LocalEmbedder",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("LocalEmbedder should not load for bm25")),
+    )
+
+    with pytest.raises(ValueError, match="Query must not be empty"):
+        service.search("   ")
+    with pytest.raises(ValueError, match="top_k must be > 0"):
+        service.search("ERR_UPSTREAM_5024", top_k=0)
+    with pytest.raises(ValueError, match="Question must not be empty"):
+        service.ask("  ")
+    with pytest.raises(ValueError, match="top_k must be > 0"):
+        service.ask("What is 5024?", top_k=-1)
+    with pytest.raises(ValueError):
+        service.search("retry", reference_date="not-a-date")
+
+    hit = service.search("ERR_UPSTREAM_5024", reference_date="2026-11-15")
+    assert hit["strategy"] == "bm25"
+    assert hit["top_k"] == 1
+    assert hit["results"][0]["source"] == "runbook.md"
+
+    miss = service.search("ERR_UPSTREAM_5024", metadata_filter="category=recipes")
+    assert miss["top_k"] == 0
+    assert miss["matched_chunk_count"] == 0
+    assert miss["results"] == []
+
+
+def test_memoar_service_ingest_refreshes_cache_and_model_caching(monkeypatch, tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    index_dir = tmp_path / "index"
+    data_dir.mkdir()
+    (data_dir / "ops.md").write_text("---\nteam: infra\n---\n# Ops\nGraceful reload.", encoding="utf-8")
+
+    created_embedders: list[str] = []
+    created_rerankers: list[str] = []
+
+    class _FakeEmbedder:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+            created_embedders.append(model_name)
+
+        def embed_texts(self, texts: list[str]) -> np.ndarray:
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+    class _FakeReranker:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+            created_rerankers.append(model_name)
+
+    monkeypatch.setattr("memoar.core.service.LocalEmbedder", _FakeEmbedder)
+    monkeypatch.setattr("memoar.core.service.CrossEncoderReranker", _FakeReranker)
+
+    cfg = MemoarConfig.resolve(
+        data_dir=data_dir,
+        index_dir=index_dir,
+        eval_dir=tmp_path / "eval",
+        embedding_model="embed-v1",
+        reranker_model="rerank-v1",
+    )
+    service = MemoarService(cfg)
+
+    # Caching & invalidation on model name change
+    e1 = service._get_embedder()
+    e2 = service._get_embedder("embed-v1")
+    e3 = service._get_embedder("embed-v2")
+    assert e1 is e2
+    assert e3 is not e1
+    assert created_embedders == ["embed-v1", "embed-v2"]
+
+    r1 = service._get_reranker()
+    r2 = service._get_reranker()
+    assert r1 is r2
+    service.config = MemoarConfig.resolve(
+        data_dir=data_dir,
+        index_dir=index_dir,
+        eval_dir=tmp_path / "eval",
+        embedding_model="embed-v1",
+        reranker_model="rerank-v2",
+    )
+    r3 = service._get_reranker()
+    assert r3 is not r1
+    assert created_rerankers == ["rerank-v1", "rerank-v2"]
+
+    ingest_res = service.ingest(chunk_size=200, overlap=20)
+    assert ingest_res["num_files"] == 1
+    assert ingest_res["num_chunks"] >= 1
+    assert ingest_res["index_mode"] == "flat"
+    assert service._index is not None
+    assert service._bm25 is not None
+
+    status = service.index_status()
+    assert status["indexed"] is True
+    assert status["num_files"] == 1
+    assert status["last_modified"] is not None
+    assert "team" in status["metadata_schema"]
+
+    # Session helpers
+    assert service.list_sessions()["total_sessions"] == 0
+    assert service.get_session_history("  s1  ") == {"session_id": "s1", "turn_count": 0, "turns": []}
+    assert service.clear_session("s1") == {"session_id": "s1", "cleared_count": 0}

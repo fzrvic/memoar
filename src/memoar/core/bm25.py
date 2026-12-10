@@ -94,7 +94,7 @@ class BM25Index:
         cls, chunks: list[Chunk], *, k1: float = 1.5, b: float = 0.75
     ) -> BM25Index:
         """Build a BM25Index from Chunk objects."""
-        return cls([chunk.text for chunk in chunks], k1=k1, b=b)
+        return cls([chunk.index_text for chunk in chunks], k1=k1, b=b)
 
     def score_all(self, query: str) -> np.ndarray:
         """Compute Okapi BM25 scores for query against all indexed documents."""

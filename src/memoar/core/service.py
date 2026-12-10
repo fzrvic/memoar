@@ -69,6 +69,7 @@ class MemoarService:
             bm25=self._bm25,
             reranker=self._reranker,
             metadata_schema=index.metadata_schema,
+            parents=index.parents,
         )
 
     def _resolve_doc_path(self, source: str) -> Path:
@@ -98,6 +99,7 @@ class MemoarService:
         self_query: bool = False,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
+        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve ranked chunks from the local knowledge base without calling an LLM."""
         if not query.strip():
@@ -118,6 +120,7 @@ class MemoarService:
             ollama_model=self.config.ollama_model,
             ollama_url=self.config.ollama_url,
         )
+        parent_expanded = qs._should_expand_parents(expand_parents)
         if allowed_indices is not None and not allowed_indices:
             hits = []
             transform_mode = "none"
@@ -134,6 +137,7 @@ class MemoarService:
                 ollama_model=self.config.ollama_model,
                 ollama_url=self.config.ollama_url,
                 allowed_indices=allowed_indices,
+                expand_parents=expand_parents,
             )
             transform_mode = tr.mode_applied
             transformed_queries = list(tr.queries)
@@ -145,6 +149,7 @@ class MemoarService:
                 strategy=active_strategy,
                 candidate_k=candidate_k,
                 allowed_indices=allowed_indices,
+                expand_parents=expand_parents,
             )
             transform_mode = "none"
             transformed_queries = []
@@ -163,6 +168,7 @@ class MemoarService:
             "transform": transform_mode,
             "transformed_queries": transformed_queries,
             "hypothetical_doc": hypothetical_doc,
+            "parent_expanded": parent_expanded,
             "top_k": len(hits),
             "latency_ms": latency_ms,
             "results": [
@@ -170,6 +176,7 @@ class MemoarService:
                     "rank": rank,
                     "chunk_id": chunk.chunk_id,
                     "source": chunk.source,
+                    "section_title": chunk.section_title,
                     "start_char": chunk.start_char,
                     "end_char": chunk.end_char,
                     "score": round(float(score), 6),
@@ -196,6 +203,7 @@ class MemoarService:
         self_query: bool = False,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
+        expand_parents: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
@@ -227,6 +235,7 @@ class MemoarService:
             self_query=self_query,
             metadata_filter=metadata_filter,
             reference_date=ref_date,
+            expand_parents=expand_parents,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
@@ -247,6 +256,7 @@ class MemoarService:
             "semantic_query": result.semantic_query,
             "applied_filter": result.applied_filter,
             "matched_chunk_count": result.matched_chunk_count,
+            "parent_expanded": result.parent_expanded,
             "transform": result.transform_mode,
             "transformed_queries": list(result.transformed_queries),
             "hypothetical_doc": result.hypothetical_doc,
@@ -263,6 +273,7 @@ class MemoarService:
                     "rank": rank,
                     "chunk_id": chunk.chunk_id,
                     "source": chunk.source,
+                    "section_title": chunk.section_title,
                     "start_char": chunk.start_char,
                     "end_char": chunk.end_char,
                     "score": round(float(score), 6),
@@ -304,6 +315,12 @@ class MemoarService:
         chunk_size: int = 400,
         overlap: int = 80,
         data_dir: str | Path | None = None,
+        hierarchical: bool = False,
+        parent_size: int = 1600,
+        parent_overlap: int = 160,
+        child_size: int = 280,
+        child_overlap: int = 50,
+        contextualize: str = "structural",
     ) -> dict[str, Any]:
         """Re-index Markdown files into index_dir and refresh in-memory caches."""
         t0 = time.perf_counter()
@@ -320,6 +337,14 @@ class MemoarService:
             overlap=overlap,
             model=self.config.embedding_model,
             embedder=embedder,
+            hierarchical=hierarchical,
+            parent_size=parent_size,
+            parent_overlap=parent_overlap,
+            child_size=child_size,
+            child_overlap=child_overlap,
+            contextualize=contextualize,
+            ollama_model=self.config.ollama_model,
+            ollama_url=self.config.ollama_url,
         )
         # Force reload of index + BM25 on next access (or immediately)
         self._index = None
@@ -330,6 +355,8 @@ class MemoarService:
         return {
             "num_files": result.num_files,
             "num_chunks": result.num_chunks,
+            "index_mode": result.index_mode,
+            "num_parents": result.num_parents,
             "model": result.model,
             "chunk_size": result.chunk_size,
             "overlap": result.overlap,
@@ -401,17 +428,23 @@ class MemoarService:
         )
         num_files = 0
         num_chunks = 0
+        num_parents = 0
+        index_mode = "flat"
         active_model = self.config.embedding_model
         metadata_schema: dict[str, Any] = {}
         if mtime is not None:
             index = self._ensure_index_loaded()
             num_files = len({chunk.source for chunk in index.chunks})
             num_chunks = len(index.chunks)
+            num_parents = len(index.parents)
+            index_mode = index.index_mode
             active_model = index.model
             metadata_schema = index.metadata_schema
 
         return {
             "indexed": mtime is not None,
+            "index_mode": index_mode,
+            "num_parents": num_parents,
             "data_dir": str(self.config.data_dir),
             "index_dir": str(self.config.index_dir),
             "eval_dir": str(self.config.eval_dir),

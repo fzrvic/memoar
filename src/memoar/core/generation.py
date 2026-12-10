@@ -37,6 +37,8 @@ class QueryResult:
     semantic_query: str | None = None
     applied_filter: dict[str, Any] | None = None
     matched_chunk_count: int | None = None
+    parent_expanded: bool = False
+    parent_count: int | None = None
 
 
 def extract_citations(text: str) -> list[str]:
@@ -59,13 +61,14 @@ def build_grounded_prompt(
     """Construct a strict grounded prompt instructing citation from retrieved chunks."""
     context_blocks: list[str] = []
     for chunk, _score in retrieved:
+        section_suffix = f" | Section: {chunk.section_title}" if chunk.section_title else ""
         meta_suffix = (
             f" | Metadata: {json.dumps(chunk.metadata, ensure_ascii=False)}"
             if chunk.metadata
             else ""
         )
         context_blocks.append(
-            f"Source: [{chunk.source}] (chars {chunk.start_char}-{chunk.end_char}){meta_suffix}\n"
+            f"Source: [{chunk.source}]{section_suffix} (chars {chunk.start_char}-{chunk.end_char}){meta_suffix}\n"
             f"{chunk.text.strip()}"
         )
     context_text = "\n\n---\n\n".join(context_blocks)
@@ -153,6 +156,8 @@ def format_query_result(
         lines.append(f"Applied Filter: {json.dumps(result.applied_filter, ensure_ascii=False)}")
     if result.matched_chunk_count is not None:
         lines.append(f"Matched Chunks: {result.matched_chunk_count}")
+    if result.parent_expanded:
+        lines.append(f"Parent Expansion: enabled ({len(result.retrieved)} section(s))")
     if result.transform_mode != "none":
         lines.append(f"Query Transform: {result.transform_mode}")
         if result.hypothetical_doc:
@@ -175,6 +180,8 @@ def format_query_result(
             f"\n[{rank}] {chunk.source} "
             f"(chars {chunk.start_char}-{chunk.end_char}) | {score_label}={score:.4f}"
         )
+        if chunk.section_title:
+            lines.append(f"Section: {chunk.section_title}")
         if chunk.metadata:
             lines.append(f"Metadata: {json.dumps(chunk.metadata, ensure_ascii=False)}")
         lines.append("-" * 72)

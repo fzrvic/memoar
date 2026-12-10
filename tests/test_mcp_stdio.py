@@ -126,6 +126,8 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 status_read = await session.read_resource("memoar://index/status")
                 status_payload = json.loads(status_read.contents[0].text)
                 assert status_payload["indexed"] is True
+                assert status_payload["index_mode"] == "flat"
+                assert status_payload["num_parents"] == 0
                 assert status_payload["num_chunks"] == 1
                 assert "category" in status_payload["metadata_schema"]
 

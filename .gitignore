@@ -8,6 +8,7 @@ index/
 index_papers/
 index_recipes/
 index_expenses/
+index_handbook/
 papers/*.pdf
 eval/
 .env

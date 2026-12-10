@@ -20,6 +20,7 @@ from memoar.core.chunking import Chunk
 from memoar.core.conversation import rewrite_standalone_query
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama
+from memoar.core.hierarchical import ParentSection, expand_to_parents
 from memoar.core.metadata import (
     FilterGroup,
     extract_self_query,
@@ -65,6 +66,7 @@ class QueryService:
         bm25: BM25Index | None = None,
         reranker: CrossEncoderReranker | None = None,
         metadata_schema: dict[str, Any] | None = None,
+        parents: dict[str, ParentSection] | None = None,
     ) -> None:
         self.chunks = chunks
         self.embeddings = embeddings
@@ -75,6 +77,12 @@ class QueryService:
         self.metadata_schema: dict[str, Any] = (
             dict(metadata_schema) if metadata_schema is not None else infer_metadata_schema(chunks)
         )
+        self.parents: dict[str, ParentSection] = dict(parents) if parents else {}
+
+    def _should_expand_parents(self, expand_parents: bool | None) -> bool:
+        if not self.parents:
+            return False
+        return True if expand_parents is None else bool(expand_parents)
 
     def _get_reranker(self) -> CrossEncoderReranker:
         if self._reranker is None or self._reranker.model_name != self.reranker_model:
@@ -100,6 +108,7 @@ class QueryService:
             embedder=embedder,
             reranker_model=reranker_model,
             metadata_schema=index.metadata_schema,
+            parents=index.parents,
         )
 
     def _retrieve_indices(
@@ -209,17 +218,23 @@ class QueryService:
         candidate_k: int = 20,
         rrf_k: int = 60,
         allowed_indices: set[int] | None = None,
+        expand_parents: bool | None = None,
     ) -> list[tuple[Chunk, float]]:
         """Retrieve top-k chunks using naive, bm25, hybrid (RRF), or hybrid-rerank."""
+        do_expand = self._should_expand_parents(expand_parents)
+        child_top_k = max(top_k * 2, top_k) if do_expand else top_k
         hits = self._retrieve_indices(
             question,
-            top_k=top_k,
+            top_k=child_top_k,
             strategy=strategy,
-            candidate_k=candidate_k,
+            candidate_k=max(candidate_k, child_top_k),
             rrf_k=rrf_k,
             allowed_indices=allowed_indices,
         )
-        return [(self.chunks[idx], score) for idx, score in hits]
+        chunk_hits = [(self.chunks[idx], score) for idx, score in hits]
+        if do_expand:
+            return expand_to_parents(chunk_hits, self.parents, top_k=top_k)
+        return chunk_hits
 
     def retrieve_transformed(
         self,
@@ -235,6 +250,7 @@ class QueryService:
         ollama_model: str = DEFAULT_OLLAMA_MODEL,
         ollama_url: str = DEFAULT_OLLAMA_URL,
         allowed_indices: set[int] | None = None,
+        expand_parents: bool | None = None,
     ) -> tuple[list[tuple[Chunk, float]], TransformResult]:
         """Transform a query (multi-query, HyDE, decompose, or auto) and retrieve top-k chunks."""
         if transform not in QUERY_TRANSFORMS:
@@ -253,8 +269,15 @@ class QueryService:
         if not self.chunks or (allowed_indices is not None and not allowed_indices):
             return [], tr
 
+        do_expand = self._should_expand_parents(expand_parents)
         eligible_count = len(allowed_indices) if allowed_indices is not None else len(self.chunks)
         k = max(1, min(top_k, eligible_count))
+        child_k = max(k * 2, k) if do_expand else k
+        child_k = min(child_k, eligible_count)
+
+        def _maybe_expand(hits: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+            return expand_to_parents(hits, self.parents, top_k=k) if do_expand else hits
+
         if tr.mode_applied == "none":
             return (
                 self.retrieve(
@@ -264,6 +287,7 @@ class QueryService:
                     candidate_k=candidate_k,
                     rrf_k=rrf_k,
                     allowed_indices=allowed_indices,
+                    expand_parents=expand_parents,
                 ),
                 tr,
             )
@@ -276,18 +300,18 @@ class QueryService:
             )
             hits = self._retrieve_indices(
                 bm25_q,
-                top_k=k,
+                top_k=child_k,
                 strategy=strategy,
-                candidate_k=candidate_k,
+                candidate_k=max(candidate_k, child_k),
                 rrf_k=rrf_k,
                 dense_query=tr.hypothetical_doc or question,
                 rerank_query=question,
                 allowed_indices=allowed_indices,
             )
-            return [(self.chunks[idx], score) for idx, score in hits], tr
+            return _maybe_expand([(self.chunks[idx], score) for idx, score in hits]), tr
 
         if tr.mode_applied == "multi-query":
-            pool = min(max(candidate_k, k), eligible_count)
+            pool = min(max(candidate_k, child_k), eligible_count)
             base_strategy = "hybrid" if strategy == "hybrid-rerank" else strategy
             ranked_lists = [
                 [
@@ -306,23 +330,24 @@ class QueryService:
             fused = reciprocal_rank_fusion(ranked_lists, k=rrf_k)
             if strategy == "hybrid-rerank":
                 candidates = [self.chunks[idx] for idx, _score in fused[:pool]]
-                return self._get_reranker().rerank(question, candidates, top_k=k), tr
-            return [(self.chunks[idx], score) for idx, score in fused[:k]], tr
+                reranked = self._get_reranker().rerank(question, candidates, top_k=child_k)
+                return _maybe_expand(reranked), tr
+            return _maybe_expand([(self.chunks[idx], score) for idx, score in fused[:child_k]]), tr
 
         # mode_applied == "decompose": retrieve per sub-question and merge round-robin.
         per_sub_hits = [
             self._retrieve_indices(
                 sub_q,
-                top_k=k,
+                top_k=child_k,
                 strategy=strategy,
-                candidate_k=candidate_k,
+                candidate_k=max(candidate_k, child_k),
                 rrf_k=rrf_k,
                 allowed_indices=allowed_indices,
             )
             for sub_q in tr.queries
         ]
-        merged = self._round_robin_merge(per_sub_hits, top_k=k)
-        return [(self.chunks[idx], score) for idx, score in merged], tr
+        merged = self._round_robin_merge(per_sub_hits, top_k=child_k)
+        return _maybe_expand([(self.chunks[idx], score) for idx, score in merged]), tr
 
     def resolve_filter_and_query(
         self,
@@ -385,6 +410,7 @@ class QueryService:
         self_query: bool = False,
         metadata_filter: FilterGroup | dict[str, Any] | str | None = None,
         reference_date: date | None = None,
+        expand_parents: bool | None = None,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via Ollama."""
         if history is None:
@@ -418,6 +444,7 @@ class QueryService:
         matched_chunk_count = len(allowed_indices) if allowed_indices is not None else None
         applied_filter_dict = active_filter.to_dict() if active_filter is not None else None
 
+        parent_expanded = self._should_expand_parents(expand_parents)
         if allowed_indices is not None and not allowed_indices:
             retrieved: list[tuple[Chunk, float]] = []
             transform_mode = "none"
@@ -434,6 +461,7 @@ class QueryService:
                 ollama_model=ollama_model,
                 ollama_url=ollama_url,
                 allowed_indices=allowed_indices,
+                expand_parents=expand_parents,
             )
             transform_mode = tr.mode_applied
             transformed_queries = list(tr.queries)
@@ -445,6 +473,7 @@ class QueryService:
                 strategy=strategy,
                 candidate_k=candidate_k,
                 allowed_indices=allowed_indices,
+                expand_parents=expand_parents,
             )
             transform_mode = "none"
             transformed_queries = []
@@ -481,4 +510,6 @@ class QueryService:
             semantic_query=semantic_query if (self_query or active_filter is not None) else None,
             applied_filter=applied_filter_dict,
             matched_chunk_count=matched_chunk_count,
+            parent_expanded=parent_expanded,
+            parent_count=len(retrieved) if parent_expanded else None,
         )

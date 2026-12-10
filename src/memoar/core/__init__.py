@@ -9,6 +9,13 @@ from memoar.core.conversation import (
 )
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import QueryResult, build_grounded_prompt, call_ollama, format_query_result
+from memoar.core.hierarchical import (
+    CONTEXTUALIZE_MODES,
+    ParentSection,
+    build_hierarchical_chunks,
+    expand_to_parents,
+    split_parent_sections,
+)
 from memoar.core.ingest import IngestResult, format_ingest_result, run_ingest
 from memoar.core.metadata import (
     FILTER_OPERATORS,
@@ -36,6 +43,7 @@ from memoar.core.service import MemoarService
 from memoar.core.store import IndexData, load_index, save_index
 
 __all__ = [
+    "CONTEXTUALIZE_MODES",
     "Chunk",
     "ConversationMemory",
     "ConversationTurn",
@@ -46,6 +54,7 @@ __all__ = [
     "IngestResult",
     "LocalEmbedder",
     "MemoarService",
+    "ParentSection",
     "QUERY_TRANSFORMS",
     "QueryResult",
     "QueryService",
@@ -54,10 +63,12 @@ __all__ = [
     "SessionStore",
     "TransformResult",
     "build_grounded_prompt",
+    "build_hierarchical_chunks",
     "call_ollama",
     "classify_query_transform",
     "cosine_similarity",
     "decompose_question",
+    "expand_to_parents",
     "extract_pdf_text",
     "extract_self_query",
     "filter_chunk_indices",
@@ -77,5 +88,6 @@ __all__ = [
     "rewrite_standalone_query",
     "run_ingest",
     "save_index",
+    "split_parent_sections",
     "transform_query",
 ]

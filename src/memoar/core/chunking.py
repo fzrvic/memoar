@@ -20,6 +20,16 @@ class Chunk:
     start_char: int
     end_char: int
     metadata: dict[str, Any] = field(default_factory=dict)
+    parent_id: str | None = None
+    section_title: str | None = None
+    context_prefix: str | None = None
+
+    @property
+    def index_text(self) -> str:
+        """Return contextualized text for embedding/BM25/reranking when context_prefix is set."""
+        if self.context_prefix:
+            return f"{self.context_prefix}\n\n{self.text}"
+        return self.text
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the chunk to a JSON-compatible dictionary."""
@@ -29,6 +39,9 @@ class Chunk:
     def from_dict(cls, data: dict[str, Any]) -> Chunk:
         """Deserialize a chunk from a dictionary loaded from JSON."""
         raw_meta = data.get("metadata")
+        raw_parent_id = data.get("parent_id")
+        raw_section = data.get("section_title")
+        raw_prefix = data.get("context_prefix")
         return cls(
             chunk_id=str(data["chunk_id"]),
             source=str(data["source"]),
@@ -36,6 +49,9 @@ class Chunk:
             start_char=int(data["start_char"]),
             end_char=int(data["end_char"]),
             metadata=dict(raw_meta) if isinstance(raw_meta, dict) else {},
+            parent_id=str(raw_parent_id) if raw_parent_id is not None else None,
+            section_title=str(raw_section) if raw_section is not None else None,
+            context_prefix=str(raw_prefix) if raw_prefix is not None else None,
         )
 
 

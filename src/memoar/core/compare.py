@@ -980,3 +980,188 @@ def format_self_query_comparison_report(report: SelfQueryComparisonReport) -> st
             f"Doc Recall@{k}: {report.avg_doc_recall[mode]:.4f} | MRR@{k}: {report.avg_mrr[mode]:.4f}"
         )
     return "\n".join(lines)
+
+
+DEFAULT_HANDBOOK_CASES: list[tuple[str, list[str], list[str]]] = [
+    (
+        "What is the home-office equipment stipend limit and who is excluded?",
+        ["engineering-employee-handbook.md"],
+        ["1,500", "contractors", "interns"],
+    ),
+    (
+        "How many days in advance must parental leave requests be submitted in Workday?",
+        ["engineering-employee-handbook.md"],
+        ["10 business days", "parental leave"],
+    ),
+    (
+        "What approval is required for travel meal or lodging receipts over $75?",
+        ["engineering-employee-handbook.md"],
+        ["vp approval", "14 days"],
+    ),
+    (
+        "What is the SLA for notifying customers after a confirmed security breach?",
+        ["security-compliance-manual.md"],
+        ["72 hours", "ciso"],
+    ),
+    (
+        "Summarize the rules for traveling internationally with company laptops.",
+        ["security-compliance-manual.md"],
+        ["filevault", "loaner"],
+    ),
+]
+
+
+@dataclass
+class HierarchicalModeResult:
+    """Retrieval metrics for one mode (child-only vs. parent-expanded) on one query."""
+
+    mode: str
+    hits: list[RankedChunk]
+    clause_recall: float
+    doc_recall: float
+    avg_chars: float
+
+
+@dataclass
+class HierarchicalItemComparison:
+    """Side-by-side comparison of child-only vs. parent-expanded retrieval."""
+
+    question: str
+    expected_sources: list[str]
+    expected_clauses: list[str]
+    child_only: HierarchicalModeResult
+    parent_expanded: HierarchicalModeResult
+
+
+@dataclass
+class HierarchicalComparisonReport:
+    """Aggregate report comparing child-only vs. small-to-big parent expansion."""
+
+    items: list[HierarchicalItemComparison]
+    strategy: str
+    top_k: int
+    avg_clause_recall: dict[str, float]
+    avg_doc_recall: dict[str, float]
+    avg_context_chars: dict[str, float]
+
+
+def _clause_recall(hits: list[RankedChunk], expected_clauses: list[str]) -> float:
+    if not expected_clauses:
+        return 1.0
+    combined = "\n".join(hit.chunk.text.lower() for hit in hits)
+    matched = sum(1 for clause in expected_clauses if clause.lower() in combined)
+    return matched / len(expected_clauses)
+
+
+def run_hierarchical_comparison(
+    *,
+    index_dir: Path | None = None,
+    strategy: str = "hybrid-rerank",
+    top_k: int = 3,
+    candidate_k: int = 20,
+    cases: list[tuple[str, list[str], list[str]]] | None = None,
+) -> HierarchicalComparisonReport:
+    """Compare raw child retrieval vs. small-to-big parent expansion on a hierarchical index."""
+    service = QueryService.from_index_dir(index_dir)
+    if not service.parents:
+        raise ValueError(
+            "The selected index has no parent sections. Ingest with `--hierarchical` first."
+        )
+
+    active_cases = cases or DEFAULT_HANDBOOK_CASES
+    items: list[HierarchicalItemComparison] = []
+
+    for question, expected_sources, expected_clauses in active_cases:
+        raw_child = service.retrieve(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            expand_parents=False,
+        )
+        child_hits = [RankedChunk(chunk, score) for chunk, score in raw_child]
+        child_res = HierarchicalModeResult(
+            mode="child-only",
+            hits=child_hits,
+            clause_recall=_clause_recall(child_hits, expected_clauses),
+            doc_recall=_multi_doc_recall(child_hits, expected_sources),
+            avg_chars=float(sum(len(h.chunk.text) for h in child_hits)),
+        )
+
+        raw_parent = service.retrieve(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            expand_parents=True,
+        )
+        parent_hits = [RankedChunk(chunk, score) for chunk, score in raw_parent]
+        parent_res = HierarchicalModeResult(
+            mode="small-to-big",
+            hits=parent_hits,
+            clause_recall=_clause_recall(parent_hits, expected_clauses),
+            doc_recall=_multi_doc_recall(parent_hits, expected_sources),
+            avg_chars=float(sum(len(h.chunk.text) for h in parent_hits)),
+        )
+
+        items.append(
+            HierarchicalItemComparison(
+                question=question,
+                expected_sources=list(expected_sources),
+                expected_clauses=list(expected_clauses),
+                child_only=child_res,
+                parent_expanded=parent_res,
+            )
+        )
+
+    n = len(items) or 1
+    return HierarchicalComparisonReport(
+        items=items,
+        strategy=strategy,
+        top_k=top_k,
+        avg_clause_recall={
+            "child-only": sum(i.child_only.clause_recall for i in items) / n,
+            "small-to-big": sum(i.parent_expanded.clause_recall for i in items) / n,
+        },
+        avg_doc_recall={
+            "child-only": sum(i.child_only.doc_recall for i in items) / n,
+            "small-to-big": sum(i.parent_expanded.doc_recall for i in items) / n,
+        },
+        avg_context_chars={
+            "child-only": sum(i.child_only.avg_chars for i in items) / n,
+            "small-to-big": sum(i.parent_expanded.avg_chars for i in items) / n,
+        },
+    )
+
+
+def format_hierarchical_comparison_report(report: HierarchicalComparisonReport) -> str:
+    """Format a HierarchicalComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Hierarchical / Contextual RAG Comparison [strategy={report.strategy}, top_k={report.top_k}]",
+        "=" * 78,
+    ]
+    for idx, item in enumerate(report.items, start=1):
+        lines.append(
+            f"\n[{idx}] {item.question}\n"
+            f"    Expected Clauses: {', '.join(item.expected_clauses)}"
+        )
+        for res in (item.child_only, item.parent_expanded):
+            lines.append(
+                f"  [{res.mode}] ClauseRecall={res.clause_recall:.2f} | "
+                f"DocRecall@{report.top_k}={res.doc_recall:.2f} | ContextChars={int(res.avg_chars)}"
+            )
+            for rank, match in enumerate(res.hits, start=1):
+                section = f" ({match.chunk.section_title})" if match.chunk.section_title else ""
+                lines.append(
+                    f"    {rank}. score={match.score:.4f} | {match.chunk.chunk_id}{section} | {snippet(match.chunk.text)}"
+                )
+
+    k = report.top_k
+    lines.extend(["\n" + "=" * 78, f"Summary Metrics ({len(report.items)} Queries):"])
+    for mode in ("child-only", "small-to-big"):
+        lines.append(
+            f"  {mode:<13} -> Clause Recall: {report.avg_clause_recall[mode]:.4f} | "
+            f"Doc Recall@{k}: {report.avg_doc_recall[mode]:.4f} | "
+            f"Avg Context Chars: {report.avg_context_chars[mode]:.0f}"
+        )
+    return "\n".join(lines)

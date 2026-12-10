@@ -394,6 +394,9 @@ def run_eval(
     llm_config: LLMConfig | None = None,
     retrieval_only: bool = False,
     refresh: bool = False,
+    crag: bool = False,
+    web_search: bool = False,
+    self_rag: bool = True,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> EvalSummary:
     """Run standardized RAG evaluation and persist latest_results.json."""
@@ -433,7 +436,7 @@ def run_eval(
             on_progress(idx, total, q.question_id)
 
         res = None
-        if transform != "none":
+        if transform != "none" or crag:
             res = service.ask(
                 q.question,
                 top_k=top_k,
@@ -444,6 +447,9 @@ def run_eval(
                 ollama_url=ollama_url,
                 llm_config=active_llm_config,
                 transform=transform,
+                crag=crag,
+                web_search=web_search,
+                self_rag=self_rag,
             )
             retrieved = res.retrieved
         else:

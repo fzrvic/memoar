@@ -105,7 +105,15 @@ def test_mcp_stdio_tools_and_resources(tmp_path: Path) -> None:
                 assert "num_variations" not in search_props
 
                 ask_props = set(tools_by_name["memoar_ask"].input_schema["properties"].keys())
-                assert {"question", "strategy", "transform", "session_id"}.issubset(ask_props)
+                assert {
+                    "question",
+                    "strategy",
+                    "transform",
+                    "session_id",
+                    "crag",
+                    "web_search",
+                    "self_rag",
+                }.issubset(ask_props)
                 assert "model" not in ask_props
                 assert "rewrite_query" not in ask_props
 

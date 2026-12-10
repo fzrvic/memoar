@@ -14,7 +14,7 @@ from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import SUPPORTED_DOC_EXTENSIONS, extract_pdf_text
 from memoar.core.conversation import SessionStore
 from memoar.core.embeddings import LocalEmbedder
-from memoar.core.generation import extract_citations
+from memoar.core.generation import extract_citations, extract_web_citations
 from memoar.core.ingest import run_ingest
 from memoar.core.rerank import CrossEncoderReranker
 from memoar.core.retrieval import QueryService
@@ -104,6 +104,9 @@ class MemoarService:
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
         expand_parents: bool | None = None,
+        crag: bool | None = None,
+        web_search: bool | None = None,
+        self_rag: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve ranked chunks from the local knowledge base without calling an LLM."""
         if not query.strip():
@@ -131,6 +134,7 @@ class MemoarService:
             if expand_parents is not None
             else self.config.retrieval.expand_parents
         )
+        active_crag = crag if crag is not None else self.config.corrective.enabled
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         qs = self._build_query_service(need_embedder=(active_strategy != "bm25"))
         active_llm_config = self.config.to_llm_config()
@@ -231,6 +235,9 @@ class MemoarService:
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
         expand_parents: bool | None = None,
+        crag: bool | None = None,
+        web_search: bool | None = None,
+        self_rag: bool | None = None,
     ) -> dict[str, Any]:
         """Retrieve context chunks and generate a grounded answer via local Ollama."""
         if not question.strip():
@@ -268,6 +275,7 @@ class MemoarService:
             if expand_parents is not None
             else self.config.retrieval.expand_parents
         )
+        active_crag = crag if crag is not None else self.config.corrective.enabled
         ref_date = date.fromisoformat(reference_date) if reference_date else None
         memory = self._sessions.get_or_create(session_id) if session_id is not None else None
         history = memory.turns if memory is not None else None
@@ -291,12 +299,17 @@ class MemoarService:
             metadata_filter=metadata_filter,
             reference_date=ref_date,
             expand_parents=active_expand_parents,
+            crag=active_crag,
+            web_search=web_search,
+            self_rag=self_rag,
+            corrective_config=self.config.corrective,
         )
         if qs._reranker is not None:
             self._reranker = qs._reranker
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         citations = extract_citations(result.llm_answer) if result.llm_answer else []
+        web_citations = extract_web_citations(result.llm_answer) if result.llm_answer else []
         if memory is not None and result.llm_answer is not None:
             memory.append(
                 question,
@@ -324,6 +337,8 @@ class MemoarService:
             "llm_error": result.llm_error,
             "ollama_error": result.ollama_error,
             "citations": citations,
+            "web_citations": web_citations,
+            "crag": result.corrective_trace.to_dict() if result.corrective_trace is not None else None,
             "latency_ms": latency_ms,
             "retrieved": [
                 {

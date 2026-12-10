@@ -12,12 +12,14 @@ from memoar.config import MemoarConfig, default_config_dict
 from memoar.core.compare import (
     format_comparison_report,
     format_conversational_comparison_report,
+    format_corrective_comparison_report,
     format_hierarchical_comparison_report,
     format_hybrid_comparison_report,
     format_self_query_comparison_report,
     format_transform_comparison_report,
     run_comparison,
     run_conversational_comparison,
+    run_corrective_comparison,
     run_hierarchical_comparison,
     run_hybrid_comparison,
     run_self_query_comparison,
@@ -85,6 +87,7 @@ def _print_query_turn(
         if args.expand_parents is not None
         else cfg.retrieval.expand_parents
     )
+    crag = args.crag if args.crag is not None else cfg.corrective.enabled
     llm_config = cfg.to_llm_config(
         provider=(args.llm if args.llm in ("ollama", "openai") else None)
     )
@@ -106,6 +109,10 @@ def _print_query_turn(
         metadata_filter=args.metadata_filter,
         reference_date=date.fromisoformat(args.reference_date) if args.reference_date else None,
         expand_parents=expand_parents,
+        crag=crag,
+        web_search=args.web_search,
+        self_rag=args.self_rag,
+        corrective_config=cfg.corrective,
     )
     print(
         format_query_result(
@@ -264,6 +271,26 @@ def _cmd_compare_hierarchical(args: argparse.Namespace, cfg: MemoarConfig) -> No
     print(format_hierarchical_comparison_report(report))
 
 
+def _cmd_compare_corrective(args: argparse.Namespace, cfg: MemoarConfig) -> None:
+    web_search = (
+        args.web_search
+        if args.web_search is not None
+        else cfg.corrective.web_search_enabled
+    )
+    report = run_corrective_comparison(
+        index_dir=cfg.index_dir,
+        strategy=args.strategy or cfg.strategy,
+        top_k=args.top_k if args.top_k is not None else cfg.retrieval.top_k,
+        candidate_k=cfg.retrieval.candidate_k,
+        web_search=web_search,
+        corrective_config=cfg.corrective,
+        ollama_model=cfg.ollama_model,
+        ollama_url=cfg.ollama_url,
+        llm_config=cfg.to_llm_config(),
+    )
+    print(format_corrective_comparison_report(report))
+
+
 def _cmd_eval(args: argparse.Namespace, cfg: MemoarConfig) -> None:
     def _progress(idx: int, total: int, qid: str) -> None:
         print(f"[{idx}/{total}] Evaluating {qid}...", flush=True)
@@ -286,6 +313,9 @@ def _cmd_eval(args: argparse.Namespace, cfg: MemoarConfig) -> None:
         llm_config=cfg.to_llm_config(),
         retrieval_only=args.retrieval_only,
         refresh=args.refresh,
+        crag=args.crag if args.crag is not None else cfg.corrective.enabled,
+        web_search=args.web_search if args.web_search is not None else False,
+        self_rag=args.self_rag if args.self_rag is not None else cfg.corrective.self_rag_enabled,
         on_progress=_progress,
     )
     print(format_eval_report(summary))
@@ -410,6 +440,45 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Return raw child chunks instead of expanding to parent sections.",
     )
+    query_parser.add_argument(
+        "--crag",
+        dest="crag",
+        action="store_true",
+        default=None,
+        help="Enable Corrective RAG grading, rewrite/web fallback, and Self-RAG verification.",
+    )
+    query_parser.add_argument(
+        "--no-crag",
+        dest="crag",
+        action="store_false",
+        help="Disable Corrective RAG even if enabled in config.",
+    )
+    query_parser.add_argument(
+        "--web-search",
+        dest="web_search",
+        action="store_true",
+        default=None,
+        help="Allow web search fallback during CRAG (defaults to config corrective.web_search_enabled).",
+    )
+    query_parser.add_argument(
+        "--no-web-search",
+        dest="web_search",
+        action="store_false",
+        help="Disable web search fallback during CRAG (local rewrite/refusal only).",
+    )
+    query_parser.add_argument(
+        "--self-rag",
+        dest="self_rag",
+        action="store_true",
+        default=None,
+        help="Enable Self-RAG grounding verification during CRAG.",
+    )
+    query_parser.add_argument(
+        "--no-self-rag",
+        dest="self_rag",
+        action="store_false",
+        help="Skip Self-RAG post-generation grounding check during CRAG.",
+    )
     query_parser.set_defaults(handler=_cmd_query, needs_config=True)
 
     compare_parser = subparsers.add_parser(
@@ -508,6 +577,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_hier_parser.set_defaults(handler=_cmd_compare_hierarchical, needs_config=True)
 
+    compare_crag_parser = subparsers.add_parser(
+        "compare_corrective",
+        aliases=["compare-corrective"],
+        help="Compare standard hybrid-rerank vs. CRAG + Self-RAG on Self-Checking Tech Assistant queries.",
+    )
+    compare_crag_parser.add_argument(
+        "--strategy",
+        choices=RETRIEVAL_STRATEGIES,
+        default=None,
+        help="Retrieval strategy override (defaults to config retrieval.strategy).",
+    )
+    compare_crag_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Number of top chunks to retrieve per query (defaults to config retrieval.top_k).",
+    )
+    compare_crag_parser.add_argument(
+        "--no-web-search",
+        dest="web_search",
+        action="store_false",
+        default=None,
+        help="Disable web search fallback during comparison.",
+    )
+    compare_crag_parser.set_defaults(handler=_cmd_compare_corrective, needs_config=True)
+
     eval_parser = subparsers.add_parser(
         "eval",
         help="Evaluate Memoar RAG on a standardized HuggingFace RAGBench slice.",
@@ -539,6 +634,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--refresh",
         action="store_true",
         help="Re-download the dataset slice and rebuild the eval index.",
+    )
+    eval_parser.add_argument(
+        "--crag",
+        dest="crag",
+        action="store_true",
+        default=None,
+        help="Enable Corrective RAG grading and Self-RAG verification during evaluation.",
+    )
+    eval_parser.add_argument(
+        "--web-search",
+        dest="web_search",
+        action="store_true",
+        default=None,
+        help="Allow web search fallback during eval (disabled by default for closed-book benchmarks).",
+    )
+    eval_parser.add_argument(
+        "--no-web-search",
+        dest="web_search",
+        action="store_false",
+        help="Disable web search fallback during eval.",
+    )
+    eval_parser.add_argument(
+        "--no-self-rag",
+        dest="self_rag",
+        action="store_false",
+        default=None,
+        help="Disable Self-RAG grounding verification during eval.",
     )
     eval_parser.set_defaults(handler=_cmd_eval, needs_config=True)
 

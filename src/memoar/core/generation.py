@@ -7,13 +7,18 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import openai
 
 from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL
 from memoar.core.chunking import Chunk
+
+if TYPE_CHECKING:
+    from memoar.core.corrective import CorrectiveTrace
+    from memoar.core.web_search import WebSearchResult
 
 _STRATEGY_SCORE_LABELS = {
     "naive": "cosine",
@@ -22,6 +27,7 @@ _STRATEGY_SCORE_LABELS = {
     "hybrid-rerank": "rerank",
 }
 _CITATION_RE = re.compile(r"\[([A-Za-z0-9._-]+\.(?:md|pdf))\]")
+_WEB_CITATION_RE = re.compile(r"\[(web:\d+)\]")
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,7 @@ class QueryResult:
     llm_provider: str = "ollama"
     llm_model: str | None = None
     llm_error: str | None = None
+    corrective_trace: CorrectiveTrace | None = None
 
     def __post_init__(self) -> None:
         if self.llm_error is None and self.ollama_error is not None:
@@ -88,11 +95,23 @@ def extract_citations(text: str) -> list[str]:
     return citations
 
 
+def extract_web_citations(text: str) -> list[str]:
+    """Return unique bracketed web citations (e.g. 'web:1') cited in text, preserving order."""
+    seen: set[str] = set()
+    citations: list[str] = []
+    for match in _WEB_CITATION_RE.findall(text):
+        if match not in seen:
+            seen.add(match)
+            citations.append(match)
+    return citations
+
+
 def build_grounded_prompt(
     question: str,
     retrieved: list[tuple[Chunk, float]],
     *,
     history: str | None = None,
+    web_results: Sequence[WebSearchResult] | None = None,
 ) -> str:
     """Construct a strict grounded prompt instructing citation from retrieved chunks."""
     context_blocks: list[str] = []
@@ -107,10 +126,20 @@ def build_grounded_prompt(
             f"Source: [{chunk.source}]{section_suffix} (chars {chunk.start_char}-{chunk.end_char}){meta_suffix}\n"
             f"{chunk.text.strip()}"
         )
+    for idx, web in enumerate(web_results or (), start=1):
+        context_blocks.append(
+            f"Web Source: [web:{idx}] {web.title} ({web.url})\n"
+            f"{web.snippet.strip()}"
+        )
     context_text = "\n\n---\n\n".join(context_blocks)
     history_section = (
         f"Recent Conversation:\n{history.strip()}\n\n"
         if history and history.strip()
+        else ""
+    )
+    web_rule = (
+        " or [web:N] for Web Sources (for example [web:1])"
+        if web_results
         else ""
     )
 
@@ -120,7 +149,7 @@ def build_grounded_prompt(
         "1. Answer the question using ONLY the Context Excerpts below. Note that consecutive excerpts "
         "from the same source may overlap at character boundaries—read them together carefully.\n"
         "2. Cite every factual claim inline with the exact bracketed source filename shown in "
-        "'Source: [...]', for example [nginx-runbook.md].\n"
+        f"'Source: [...]', for example [nginx-runbook.md]{web_rule}.\n"
         "3. You may use Recent Conversation only to understand follow-up context, never as a factual source.\n"
         "4. If the excerpts do not contain enough information to answer, reply with exact text: "
         '"I don\'t have enough information in the indexed notes to answer that."\n\n'
@@ -307,6 +336,32 @@ def format_query_result(
         lines.append(f"Matched Chunks: {result.matched_chunk_count}")
     if result.parent_expanded:
         lines.append(f"Parent Expansion: enabled ({len(result.retrieved)} section(s))")
+    if result.corrective_trace is not None:
+        ct = result.corrective_trace
+        lines.append(
+            f"CRAG Decision: {ct.initial_decision} -> action={ct.final_action}"
+        )
+        if ct.rewritten_query:
+            lines.append(f"CRAG Rewritten Query: {ct.rewritten_query}")
+        if ct.web_query:
+            lines.append(f"CRAG Web Query: {ct.web_query}")
+        for g in ct.grades:
+            outdated_tag = " [OUTDATED]" if g.outdated else ""
+            lines.append(
+                f"  Grade [{g.source}]: {g.verdict} (score={g.score:.2f}){outdated_tag}"
+                + (f" — {g.reason}" if g.reason else "")
+            )
+        for idx, web in enumerate(ct.web_results, start=1):
+            lines.append(f"  [web:{idx}] {web.title} ({web.url})")
+        if ct.web_error:
+            lines.append(f"  Web Search Note: {ct.web_error}")
+        for check in ct.self_rag_checks:
+            rev_tag = " [revised]" if check.revised else ""
+            lines.append(
+                f"Self-RAG Check{rev_tag}: support={check.support_verdict} | "
+                f"utility={check.utility_verdict}"
+                + (f" — {check.reason}" if check.reason else "")
+            )
     if result.transform_mode != "none":
         lines.append(f"Query Transform: {result.transform_mode}")
         if result.hypothetical_doc:

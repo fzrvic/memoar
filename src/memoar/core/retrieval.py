@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -13,11 +13,13 @@ from memoar.config import (
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_RERANKER_MODEL,
+    CorrectiveConfig,
     MemoarConfig,
 )
 from memoar.core.bm25 import BM25Index
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import rewrite_standalone_query
+from memoar.core.corrective import CorrectiveTrace, run_corrective_rag
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import (
     LLMConfig,
@@ -41,6 +43,7 @@ from memoar.core.store import load_index
 
 if TYPE_CHECKING:
     from memoar.core.conversation import ConversationTurn
+    from memoar.core.web_search import WebSearchResult
 
 RETRIEVAL_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
 
@@ -423,6 +426,11 @@ class QueryService:
         metadata_filter: FilterGroup | dict[str, Any] | str | None = None,
         reference_date: date | None = None,
         expand_parents: bool | None = None,
+        crag: bool = False,
+        web_search: bool | None = None,
+        self_rag: bool | None = None,
+        corrective_config: CorrectiveConfig | None = None,
+        web_search_fn: Callable[[str, int], tuple[list[WebSearchResult], str | None]] | None = None,
     ) -> QueryResult:
         """Retrieve top-k chunks and optionally generate a grounded answer via configured LLM."""
         active_llm_config = resolve_llm_config(
@@ -512,31 +520,74 @@ class QueryService:
             transformed_queries = []
             hypothetical_doc = None
 
-        prompt = build_grounded_prompt(
-            question,
-            retrieved,
-            history=history_text if (history_text and include_history_in_prompt) else None,
-        )
+        history_for_prompt = history_text if (history_text and include_history_in_prompt) else None
+        corrective_trace: CorrectiveTrace | None = None
 
-        llm_answer: str | None = None
-        llm_error: str | None = None
-        if not retrieved and active_filter is not None:
-            if llm_enabled:
-                llm_answer = "No indexed documents match the requested metadata filters."
-        elif llm_enabled:
-            if active_llm_config.provider != "ollama":
-                llm_answer, err = call_llm(prompt, active_llm_config)
-            else:
-                llm_answer, err = call_ollama(
-                    prompt, active_llm_config.model, active_llm_config.url
+        if crag and not (not retrieved and active_filter is not None):
+            def _crag_retrieve(next_query: str) -> list[tuple[Chunk, float]]:
+                if transform != "none":
+                    hits, _tr = self.retrieve_transformed(
+                        next_query,
+                        transform=transform,
+                        top_k=top_k,
+                        strategy=strategy,
+                        candidate_k=candidate_k,
+                        num_variations=num_variations,
+                        ollama_model=ollama_model,
+                        ollama_url=ollama_url,
+                        llm_config=active_llm_config,
+                        allowed_indices=allowed_indices,
+                        expand_parents=expand_parents,
+                    )
+                    return hits
+                return self.retrieve(
+                    next_query,
+                    top_k=top_k,
+                    strategy=strategy,
+                    candidate_k=candidate_k,
+                    allowed_indices=allowed_indices,
+                    expand_parents=expand_parents,
                 )
-            if llm_answer is None and err is not None:
-                if (
-                    llm in ("ollama", "openai")
-                    or active_llm_config.provider != "ollama"
-                    or err.startswith("[!] Ollama returned HTTP")
-                ):
-                    llm_error = err
+
+            retrieved, prompt, llm_answer, llm_error, corrective_trace = run_corrective_rag(
+                question,
+                retrieved,
+                retrieve_fn=_crag_retrieve,
+                history_for_prompt=history_for_prompt,
+                corrective_config=corrective_config,
+                reference_date=reference_date,
+                llm_config=active_llm_config,
+                llm_enabled=llm_enabled,
+                web_search_enabled=web_search,
+                self_rag_enabled=self_rag,
+                web_search_fn=web_search_fn,
+            )
+        else:
+            prompt = build_grounded_prompt(
+                question,
+                retrieved,
+                history=history_for_prompt,
+            )
+
+            llm_answer = None
+            llm_error = None
+            if not retrieved and active_filter is not None:
+                if llm_enabled:
+                    llm_answer = "No indexed documents match the requested metadata filters."
+            elif llm_enabled:
+                if active_llm_config.provider != "ollama":
+                    llm_answer, err = call_llm(prompt, active_llm_config)
+                else:
+                    llm_answer, err = call_ollama(
+                        prompt, active_llm_config.model, active_llm_config.url
+                    )
+                if llm_answer is None and err is not None:
+                    if (
+                        llm in ("ollama", "openai")
+                        or active_llm_config.provider != "ollama"
+                        or err.startswith("[!] Ollama returned HTTP")
+                    ):
+                        llm_error = err
 
         return QueryResult(
             question=question,
@@ -557,4 +608,5 @@ class QueryService:
             llm_provider=active_llm_config.provider,
             llm_model=active_llm_config.model,
             llm_error=llm_error,
+            corrective_trace=corrective_trace,
         )

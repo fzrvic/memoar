@@ -10,9 +10,10 @@ from typing import Any
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 
-from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, MemoarConfig
+from memoar.config import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, CorrectiveConfig, MemoarConfig
 from memoar.core.chunking import Chunk
 from memoar.core.conversation import ConversationMemory, rewrite_standalone_query
+from memoar.core.corrective import CorrectiveTrace
 from memoar.core.embeddings import LocalEmbedder, cosine_similarity
 from memoar.core.generation import LLMConfig, extract_citations, resolve_llm_config
 from memoar.core.query_transform import TransformResult
@@ -1192,4 +1193,203 @@ def format_hierarchical_comparison_report(report: HierarchicalComparisonReport) 
             f"Doc Recall@{k}: {report.avg_doc_recall[mode]:.4f} | "
             f"Avg Context Chars: {report.avg_context_chars[mode]:.0f}"
         )
+    return "\n".join(lines)
+
+
+DEFAULT_TECH_ASSISTANT_CASES: list[tuple[str, str, list[str]]] = [
+    (
+        "What does ERR_GATEWAY_4012 mean and how do we fix it?",
+        "correct",
+        ["internal-gateway-auth.md"],
+    ),
+    (
+        "Why do database migrations hang when using prepared statements?",
+        "local_rewrite",
+        ["pgbouncer-session-pooling.md"],
+    ),
+    (
+        "What is the latest 2025/2026 recommended Python package manager and pyproject workflow?",
+        "web_fallback",
+        [],
+    ),
+    (
+        "How does HTTP/3 QUIC 0-RTT connection resumption work?",
+        "web_fallback",
+        [],
+    ),
+]
+
+
+@dataclass
+class CorrectiveItemComparison:
+    """Comparison of standard vs. CRAG + Self-RAG on one Self-Checking Tech Assistant query."""
+
+    question: str
+    expected_route: str
+    expected_sources: list[str]
+    baseline_sources: list[str]
+    baseline_doc_recall: float
+    crag_action: str
+    crag_sources: list[str]
+    crag_doc_recall: float
+    web_result_count: int
+    self_rag_verdict: str | None
+    revised: bool
+    trace: CorrectiveTrace | None = None
+
+
+@dataclass
+class CorrectiveComparisonReport:
+    """Empirical comparison of standard retrieval vs. CRAG + Self-RAG."""
+
+    items: list[CorrectiveItemComparison]
+    strategy: str
+    top_k: int
+    ollama_model: str
+    baseline_avg_doc_recall: float
+    crag_route_accuracy: float
+    crag_local_doc_recall: float
+    web_fallback_rate: float
+    self_rag_supported_rate: float
+
+
+def run_corrective_comparison(
+    *,
+    index_dir: Path | None = None,
+    strategy: str = "hybrid-rerank",
+    top_k: int = 3,
+    candidate_k: int = 20,
+    web_search: bool = True,
+    corrective_config: CorrectiveConfig | None = None,
+    ollama_model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    llm_config: LLMConfig | None = None,
+    cases: list[tuple[str, str, list[str]]] | None = None,
+    web_search_fn: Any = None,
+) -> CorrectiveComparisonReport:
+    """Compare standard hybrid-rerank vs. CRAG + Self-RAG on Self-Checking Tech Assistant queries."""
+    active_llm_config = resolve_llm_config(
+        llm_config,
+        ollama_model=ollama_model,
+        ollama_url=ollama_url,
+    )
+    service = QueryService.from_index_dir(index_dir)
+    active_cases = cases or DEFAULT_TECH_ASSISTANT_CASES
+    items: list[CorrectiveItemComparison] = []
+
+    for question, expected_route, expected_sources in active_cases:
+        base_res = service.ask(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            llm="none",
+        )
+        base_hits = [RankedChunk(c, s) for c, s in base_res.retrieved]
+        base_sources = [c.source for c, _ in base_res.retrieved]
+        base_recall = (
+            _multi_doc_recall(base_hits, expected_sources) if expected_sources else 1.0
+        )
+
+        crag_res = service.ask(
+            question,
+            top_k=top_k,
+            strategy=strategy,
+            candidate_k=candidate_k,
+            llm=active_llm_config.provider,
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+            llm_config=active_llm_config,
+            crag=True,
+            web_search=web_search,
+            self_rag=True,
+            corrective_config=corrective_config,
+            web_search_fn=web_search_fn,
+        )
+        crag_hits = [RankedChunk(c, s) for c, s in crag_res.retrieved]
+        crag_sources = [c.source for c, _ in crag_res.retrieved]
+        crag_recall = (
+            _multi_doc_recall(crag_hits, expected_sources) if expected_sources else 1.0
+        )
+        trace = crag_res.corrective_trace
+        crag_action = trace.final_action if trace is not None else "unknown"
+        web_count = len(trace.web_results) if trace is not None else 0
+        last_check = trace.self_rag_checks[-1] if (trace and trace.self_rag_checks) else None
+        verdict = last_check.support_verdict if last_check is not None else None
+        revised = any(c.revised for c in trace.self_rag_checks) if trace is not None else False
+
+        items.append(
+            CorrectiveItemComparison(
+                question=question,
+                expected_route=expected_route,
+                expected_sources=list(expected_sources),
+                baseline_sources=base_sources,
+                baseline_doc_recall=base_recall,
+                crag_action=crag_action,
+                crag_sources=crag_sources,
+                crag_doc_recall=crag_recall,
+                web_result_count=web_count,
+                self_rag_verdict=verdict,
+                revised=revised,
+                trace=trace,
+            )
+        )
+
+    n = len(items) or 1
+    local_items = [i for i in items if i.expected_sources]
+    nl = len(local_items) or 1
+    checked_items = [i for i in items if i.self_rag_verdict is not None]
+    nc = len(checked_items) or 1
+
+    def _route_match(item: CorrectiveItemComparison) -> bool:
+        if item.expected_route == "local_rewrite":
+            return item.crag_action in {"local_rewrite", "correct"}
+        return item.crag_action == item.expected_route
+
+    return CorrectiveComparisonReport(
+        items=items,
+        strategy=strategy,
+        top_k=top_k,
+        ollama_model=active_llm_config.model,
+        baseline_avg_doc_recall=sum(i.baseline_doc_recall for i in local_items) / nl,
+        crag_route_accuracy=sum(1 for i in items if _route_match(i)) / n,
+        crag_local_doc_recall=sum(i.crag_doc_recall for i in local_items) / nl,
+        web_fallback_rate=sum(1 for i in items if i.crag_action == "web_fallback") / n,
+        self_rag_supported_rate=(
+            sum(1 for i in checked_items if i.self_rag_verdict == "fully_supported") / nc
+            if checked_items
+            else 0.0
+        ),
+    )
+
+
+def format_corrective_comparison_report(report: CorrectiveComparisonReport) -> str:
+    """Format a CorrectiveComparisonReport for terminal output."""
+    lines: list[str] = [
+        f"Corrective RAG (CRAG) & Self-RAG Comparison [strategy={report.strategy}, top_k={report.top_k}, model={report.ollama_model}]",
+        "=" * 78,
+    ]
+    for idx, item in enumerate(report.items, start=1):
+        lines.append(f"\n[{idx}] {item.question} (expected route: {item.expected_route})")
+        lines.append(
+            f"  Baseline Sources: {', '.join(item.baseline_sources) or '(none)'} "
+            f"(DocRecall={item.baseline_doc_recall:.2f})"
+        )
+        lines.append(
+            f"  CRAG Action: {item.crag_action} | Local Sources: {', '.join(item.crag_sources) or '(none)'} "
+            f"| Web Results: {item.web_result_count} | Self-RAG: {item.self_rag_verdict or 'n/a'}"
+            + (" [revised]" if item.revised else "")
+        )
+
+    lines.extend(
+        [
+            "\n" + "=" * 78,
+            f"Summary Metrics ({len(report.items)} Queries):",
+            f"  Baseline Local Doc Recall@{report.top_k} : {report.baseline_avg_doc_recall:.4f}",
+            f"  CRAG Local Doc Recall@{report.top_k}     : {report.crag_local_doc_recall:.4f}",
+            f"  CRAG Route Accuracy        : {report.crag_route_accuracy:.4f}",
+            f"  Web Fallback Rate          : {report.web_fallback_rate:.4f}",
+            f"  Self-RAG Supported Rate    : {report.self_rag_supported_rate:.4f}",
+        ]
+    )
     return "\n".join(lines)

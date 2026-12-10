@@ -47,12 +47,22 @@ DEFAULT_EVAL_SUBSET = "techqa"
 DEFAULT_EVAL_SPLIT = "test"
 DEFAULT_EVAL_NUM_QUESTIONS = 15
 
+DEFAULT_CRAG_RELEVANCE_THRESHOLD = 0.5
+DEFAULT_CRAG_MAX_REWRITES = 1
+DEFAULT_WEB_SEARCH_PROVIDER = "duckduckgo"
+DEFAULT_WEB_SEARCH_MAX_RESULTS = 3
+DEFAULT_WEB_SEARCH_API_KEY_ENV = "TAVILY_API_KEY"
+DEFAULT_SELF_RAG_MAX_RETRIES = 1
+
 VALID_STRATEGIES = ("naive", "bm25", "hybrid", "hybrid-rerank")
 VALID_TRANSFORMS = ("none", "multi-query", "hyde", "decompose", "auto")
 VALID_CONTEXTUALIZE_MODES = ("none", "structural", "llm")
 VALID_LLM_PROVIDERS = ("ollama", "openai")
+VALID_WEB_SEARCH_PROVIDERS = ("duckduckgo", "tavily", "none")
 
-_TOP_LEVEL_KEYS = frozenset({"paths", "models", "ingest", "retrieval", "conversation", "eval"})
+_TOP_LEVEL_KEYS = frozenset(
+    {"paths", "models", "ingest", "retrieval", "conversation", "eval", "corrective"}
+)
 _PATHS_KEYS = frozenset({"data_dir", "index_dir", "eval_dir"})
 _MODELS_KEYS = frozenset(
     {
@@ -96,6 +106,20 @@ _CONVERSATION_KEYS = frozenset(
     {"max_turns", "max_chars", "max_sessions", "rewrite_query", "include_history_in_prompt"}
 )
 _EVAL_KEYS = frozenset({"dataset", "subset", "split", "num_questions"})
+_CORRECTIVE_KEYS = frozenset(
+    {
+        "enabled",
+        "relevance_threshold",
+        "max_rewrites",
+        "web_search_enabled",
+        "web_search_provider",
+        "web_search_max_results",
+        "web_search_api_key",
+        "web_search_api_key_env",
+        "self_rag_enabled",
+        "max_self_rag_retries",
+    }
+)
 
 
 def _is_repo_checkout(path: Path) -> bool:
@@ -257,6 +281,28 @@ def _require_int(
     return val
 
 
+def _require_float(
+    section: str,
+    data: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float = 1.0,
+) -> float:
+    if key not in data:
+        return default
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Config '{section}.{key}' must be a number.")
+    fval = float(val)
+    if fval < minimum or fval > maximum:
+        raise ValueError(
+            f"Config '{section}.{key}' must be between {minimum} and {maximum}, got {val}."
+        )
+    return fval
+
+
 def _require_bool(section: str, data: dict[str, Any], key: str, default: bool) -> bool:
     if key not in data:
         return default
@@ -367,6 +413,22 @@ class EvalConfig:
     num_questions: int = DEFAULT_EVAL_NUM_QUESTIONS
 
 
+@dataclass(frozen=True)
+class CorrectiveConfig:
+    """CRAG retrieval grading, web search fallback, and Self-RAG verification defaults."""
+
+    enabled: bool = False
+    relevance_threshold: float = DEFAULT_CRAG_RELEVANCE_THRESHOLD
+    max_rewrites: int = DEFAULT_CRAG_MAX_REWRITES
+    web_search_enabled: bool = True
+    web_search_provider: str = DEFAULT_WEB_SEARCH_PROVIDER
+    web_search_max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    web_search_api_key: str | None = None
+    web_search_api_key_env: str | None = DEFAULT_WEB_SEARCH_API_KEY_ENV
+    self_rag_enabled: bool = True
+    max_self_rag_retries: int = DEFAULT_SELF_RAG_MAX_RETRIES
+
+
 def default_config_dict() -> dict[str, Any]:
     """Return a portable default JSON configuration dictionary."""
     return {
@@ -390,6 +452,7 @@ def default_config_dict() -> dict[str, Any]:
         "retrieval": asdict(RetrievalConfig()),
         "conversation": asdict(ConversationConfig()),
         "eval": asdict(EvalConfig()),
+        "corrective": asdict(CorrectiveConfig()),
     }
 
 
@@ -415,6 +478,7 @@ class MemoarConfig:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     conversation: ConversationConfig = field(default_factory=ConversationConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
+    corrective: CorrectiveConfig = field(default_factory=CorrectiveConfig)
     config_path: Path | None = None
 
     @property
@@ -462,6 +526,8 @@ class MemoarConfig:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize resolved configuration to a JSON-compatible dictionary."""
+        corrective_dict = asdict(self.corrective)
+        corrective_dict["web_search_api_key"] = mask_api_key(self.corrective.web_search_api_key)
         return {
             "config_path": str(self.config_path) if self.config_path is not None else None,
             "paths": {
@@ -484,6 +550,7 @@ class MemoarConfig:
             "retrieval": asdict(self.retrieval),
             "conversation": asdict(self.conversation),
             "eval": asdict(self.eval),
+            "corrective": corrective_dict,
         }
 
     @classmethod
@@ -526,6 +593,7 @@ class MemoarConfig:
         retrieval_sec = _require_section(raw, "retrieval", _RETRIEVAL_KEYS)
         conv_sec = _require_section(raw, "conversation", _CONVERSATION_KEYS)
         eval_sec = _require_section(raw, "eval", _EVAL_KEYS)
+        corrective_sec = _require_section(raw, "corrective", _CORRECTIVE_KEYS)
 
         repo_root = detect_repo_root()
         user_root = default_user_data_root()
@@ -665,6 +733,64 @@ class MemoarConfig:
             ),
         )
 
+        web_search_api_key_env = _require_optional_str(
+            "corrective",
+            corrective_sec,
+            "web_search_api_key_env",
+            DEFAULT_WEB_SEARCH_API_KEY_ENV,
+        )
+        web_search_api_key = _require_optional_str(
+            "corrective", corrective_sec, "web_search_api_key", None
+        )
+        if web_search_api_key is None and web_search_api_key_env:
+            env_ws_key = os.environ.get(web_search_api_key_env, "").strip()
+            if env_ws_key:
+                web_search_api_key = env_ws_key
+
+        corrective_cfg = CorrectiveConfig(
+            enabled=_require_bool("corrective", corrective_sec, "enabled", False),
+            relevance_threshold=_require_float(
+                "corrective",
+                corrective_sec,
+                "relevance_threshold",
+                DEFAULT_CRAG_RELEVANCE_THRESHOLD,
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            max_rewrites=_require_int(
+                "corrective", corrective_sec, "max_rewrites", DEFAULT_CRAG_MAX_REWRITES, minimum=0
+            ),
+            web_search_enabled=_require_bool(
+                "corrective", corrective_sec, "web_search_enabled", True
+            ),
+            web_search_provider=_require_choice(
+                "corrective",
+                corrective_sec,
+                "web_search_provider",
+                DEFAULT_WEB_SEARCH_PROVIDER,
+                VALID_WEB_SEARCH_PROVIDERS,
+            ),
+            web_search_max_results=_require_int(
+                "corrective",
+                corrective_sec,
+                "web_search_max_results",
+                DEFAULT_WEB_SEARCH_MAX_RESULTS,
+                minimum=1,
+            ),
+            web_search_api_key=web_search_api_key,
+            web_search_api_key_env=web_search_api_key_env,
+            self_rag_enabled=_require_bool(
+                "corrective", corrective_sec, "self_rag_enabled", True
+            ),
+            max_self_rag_retries=_require_int(
+                "corrective",
+                corrective_sec,
+                "max_self_rag_retries",
+                DEFAULT_SELF_RAG_MAX_RETRIES,
+                minimum=0,
+            ),
+        )
+
         resolved_embedding = (
             embedding_model
             or _require_str("models", models_sec, "embedding", DEFAULT_EMBEDDING_MODEL)
@@ -729,5 +855,6 @@ class MemoarConfig:
             retrieval=retrieval_cfg,
             conversation=conversation_cfg,
             eval=eval_cfg,
+            corrective=corrective_cfg,
             config_path=loaded_path,
         )

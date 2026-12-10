@@ -86,7 +86,8 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
             "Retrieve relevant context from the local knowledge base and generate a grounded "
             "answer with inline citations via the configured LLM (Ollama or OpenAI-compatible). "
             "Optionally pass session_id for multi-turn conversational memory, strategy/transform "
-            "overrides for experimentation, and self_query / metadata_filter for structured metadata filtering."
+            "overrides for experimentation, self_query / metadata_filter for structured metadata filtering, "
+            "and crag=True / web_search / self_rag for Corrective RAG & Self-RAG self-checking."
         ),
     )
     def memoar_ask(
@@ -98,6 +99,9 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
         self_query: bool | None = None,
         metadata_filter: dict[str, Any] | str | None = None,
         reference_date: str | None = None,
+        crag: bool | None = None,
+        web_search: bool | None = None,
+        self_rag: bool | None = None,
     ) -> dict[str, Any]:
         return _run_stdout_safe(
             lambda: service.ask(
@@ -110,6 +114,9 @@ def create_mcp_server(config: MemoarConfig | None = None) -> MCPServer:
                 self_query=self_query,
                 metadata_filter=metadata_filter,
                 reference_date=reference_date,
+                crag=crag,
+                web_search=web_search,
+                self_rag=self_rag,
             )
         )
 

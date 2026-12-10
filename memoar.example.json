@@ -48,5 +48,17 @@
     "subset": "techqa",
     "split": "test",
     "num_questions": 15
+  },
+  "corrective": {
+    "enabled": false,
+    "relevance_threshold": 0.5,
+    "max_rewrites": 1,
+    "web_search_enabled": true,
+    "web_search_provider": "duckduckgo",
+    "web_search_max_results": 3,
+    "web_search_api_key": null,
+    "web_search_api_key_env": "TAVILY_API_KEY",
+    "self_rag_enabled": true,
+    "max_self_rag_retries": 1
   }
 }

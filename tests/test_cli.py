@@ -87,6 +87,21 @@ def test_cli_parser_supports_streamlined_subcommands_and_config_flag() -> None:
     args_openai = parser.parse_args(["query", "hello", "--llm", "openai"])
     assert args_openai.llm == "openai"
 
+    args_crag = parser.parse_args(
+        ["query", "hello", "--crag", "--no-web-search", "--no-self-rag"]
+    )
+    assert args_crag.crag is True
+    assert args_crag.web_search is False
+    assert args_crag.self_rag is False
+
+    args_cmp_crag = parser.parse_args(
+        ["compare-corrective", "--strategy", "bm25", "--top-k", "3", "--no-web-search"]
+    )
+    assert args_cmp_crag.command == "compare-corrective"
+    assert args_cmp_crag.strategy == "bm25"
+    assert args_cmp_crag.top_k == 3
+    assert args_cmp_crag.web_search is False
+
 
 def test_cli_rejects_removed_static_flags() -> None:
     parser = build_parser()

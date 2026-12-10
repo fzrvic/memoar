@@ -293,3 +293,36 @@ def test_config_openai_validation_errors(tmp_path: Path) -> None:
     empty_key.write_text(json.dumps({"models": {"api_key": "   "}}), encoding="utf-8")
     with pytest.raises(ValueError, match="models.api_key"):
         MemoarConfig.resolve(config_path=empty_key)
+
+
+def test_config_corrective_section_and_key_masking(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CUSTOM_TAVILY_KEY", "tvly-secret-key-8888")
+    cfg_file = tmp_path / "memoar.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "corrective": {
+                    "enabled": True,
+                    "relevance_threshold": 0.65,
+                    "max_rewrites": 2,
+                    "web_search_enabled": True,
+                    "web_search_provider": "tavily",
+                    "web_search_max_results": 4,
+                    "web_search_api_key_env": "CUSTOM_TAVILY_KEY",
+                    "self_rag_enabled": True,
+                    "max_self_rag_retries": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = MemoarConfig.resolve(config_path=cfg_file)
+    assert cfg.corrective.enabled is True
+    assert cfg.corrective.relevance_threshold == 0.65
+    assert cfg.corrective.web_search_provider == "tavily"
+    assert cfg.corrective.web_search_api_key == "tvly-secret-key-8888"
+
+    serialized = cfg.to_dict()
+    assert serialized["corrective"]["web_search_api_key"] == "tvl...8888"
+    assert "tvly-secret-key-8888" not in json.dumps(serialized)
+
